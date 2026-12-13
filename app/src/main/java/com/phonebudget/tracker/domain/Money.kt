@@ -72,6 +72,25 @@ object Money {
 }
 
 private val GROUPED = Regex("^\\d{1,3}([.,]\\d{3})+$")
+private val SUPERSCRIPTS = Regex("[⁰¹²³⁴⁵⁶⁷⁸⁹°º]+")
+// "25.00000" = "25.000" followed by superscript decimals "00" that OCR glued onto the number.
+private val GLUED_DECIMALS = Regex("(?<![\\d.,])(\\d{1,3}(?:([.,])\\d{3})*[.,]\\d{3})(\\d{2})(?![\\d.,])")
+
+/**
+ * Cleans OCR money text before parsing: non-breaking spaces, superscript cents ("Rp 25.000⁰⁰"),
+ * and superscript cents glued onto the number ("Rp 25.00000" -> "Rp 25.000,00").
+ */
+fun normalizeMoneyText(s: String): String {
+    var t = s.replace(' ', ' ').replace('−', '-').replace('–', '-')
+    t = SUPERSCRIPTS.replace(t, "")
+    t = GLUED_DECIMALS.replace(t) { m ->
+        val number = m.groupValues[1]
+        val groupSep = number.first { it == '.' || it == ',' }
+        val decimalSep = if (groupSep == '.') ',' else '.'
+        number + decimalSep + m.groupValues[3]
+    }
+    return t
+}
 
 /**
  * Decides whether '.' / ',' are thousand separators or a decimal point:

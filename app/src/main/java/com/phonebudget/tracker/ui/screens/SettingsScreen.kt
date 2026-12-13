@@ -2,10 +2,8 @@
 
 package com.phonebudget.tracker.ui.screens
 
-import android.Manifest
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -60,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phonebudget.tracker.AppContainer
@@ -67,9 +66,6 @@ import com.phonebudget.tracker.BuildConfig
 import com.phonebudget.tracker.data.AppSettings
 import com.phonebudget.tracker.data.CategoryEntity
 import com.phonebudget.tracker.domain.Money
-import com.phonebudget.tracker.ingest.FolderScanner
-import com.phonebudget.tracker.ingest.Notifications
-import com.phonebudget.tracker.ingest.ScanScheduler
 import com.phonebudget.tracker.ui.components.ColorDot
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -82,54 +78,34 @@ fun SettingsScreen(container: AppContainer, onOpenCategories: () -> Unit) {
     val rules by container.repo.rules.collectAsStateWithLifecycle(emptyList())
     val cats by container.repo.categories.collectAsStateWithLifecycle(emptyList())
     var dialog by remember { mutableStateOf<String?>(null) }
-    var scanning by remember { mutableStateOf(false) }
+    var pendingBackupPass by remember { mutableStateOf<CharArray?>(null) }
 
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-
-    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-
-    fun scanNow() {
-        scanning = true
-        scope.launch {
-            val r = container.scanner.scan()
-            scanning = false
-            when {
-                r.error != null -> toast(r.error)
-                r.imported == 0 -> toast("No new receipts found")
-                else -> {
-                    toast("Imported ${r.imported} receipt(s)" + if (r.needsReview > 0) ", ${r.needsReview} need tagging" else "")
-                    Notifications.newImports(context, r.imported, r.needsReview)
-                }
-            }
-        }
-    }
-
-    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        try {
-            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (_: SecurityException) {
-        }
-        scope.launch {
-            // Import screenshots sent in the last 24 hours, then everything new from now on.
-            container.prefs.setFolder(uri.toString(), System.currentTimeMillis() - 24L * 3600 * 1000)
-            ScanScheduler.apply(context, settings.autoScan)
-            scanNow()
-        }
-        if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-    }
 
     val csvExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch { runCatching { container.backup.exportCsv(uri) }.onSuccess { toast("Exported $it transactions") }.onFailure { toast("Export failed: ${it.message}") } }
     }
-    val zipExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        scope.launch { runCatching { container.backup.exportZip(uri) }.onSuccess { toast("Backed up $it transactions") }.onFailure { toast("Backup failed: ${it.message}") } }
+    val backupExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val pass = pendingBackupPass
+        pendingBackupPass = null
+        if (uri == null || pass == null) {
+            pass?.fill(' ')
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            runCatching { container.backup.exportEncrypted(uri, pass) }
+                .onSuccess { toast("Encrypted backup saved ($it transactions)") }
+                .onFailure { toast("Backup failed: ${it.message}") }
+            pass.fill(' ')
+        }
     }
-    val zipImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        scope.launch { runCatching { container.backup.importZip(uri) }.onSuccess { toast("Restored $it transactions") }.onFailure { toast("Restore failed: ${it.message}") } }
+    var restoreUri by remember { mutableStateOf<Uri?>(null) }
+    val backupImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            restoreUri = uri
+            dialog = "restorePass"
+        }
     }
 
     Scaffold(
@@ -152,77 +128,55 @@ fun SettingsScreen(container: AppContainer, onOpenCategories: () -> Unit) {
                 SettingRow("Budget month starts on", "Day ${settings.cycleStartDay}" + if (settings.cycleStartDay > 1) " (e.g. payday)" else "") { dialog = "cycle" }
                 SettingRow("Currency", "${settings.currency} (${Money.symbol(settings.currency)})") { dialog = "currency" }
                 SettingRow("Categories & category budgets", "${cats.size} categories", onClick = onOpenCategories)
-                SettingRow("Learned recipients", if (rules.isEmpty()) "None yet" else "${rules.size} remembered") { dialog = "rules" }
+                SettingRow("Remembered recipients", if (rules.isEmpty()) "None yet" else "${rules.size} remembered") { dialog = "rules" }
             }
 
-            Group("WhatsApp auto-import") {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Send receipt or transfer screenshots to yourself on WhatsApp (“Message yourself” chat). " +
-                            "The app watches WhatsApp's Sent images folder and imports anything that looks like a receipt.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    val folderLabel = settings.folderUri?.let { Uri.decode(it).substringAfterLast(':').substringAfterLast("/tree/") }
-                    Text(
-                        if (folderLabel != null) "Watching: …/${folderLabel.takeLast(48)}" else "No folder selected",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { folderPicker.launch(FolderScanner.whatsAppSentInitialUri()) }) {
-                            Text(if (settings.folderUri == null) "Choose Sent folder" else "Change folder")
-                        }
-                        if (settings.folderUri != null) {
-                            OutlinedButton(onClick = { scanNow() }, enabled = !scanning) { Text(if (scanning) "Scanning…" else "Scan now") }
-                        }
-                    }
-                    if (settings.folderUri == null) {
-                        Text(
-                            "In the picker: Android › media › com.whatsapp › WhatsApp › Media › WhatsApp Images › Sent, then tap “Use this folder”.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                HorizontalDivider()
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Check in background", style = MaterialTheme.typography.bodyLarge)
-                        Text("About every 15 minutes, plus whenever you open the app", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Switch(
-                        checked = settings.autoScan,
-                        onCheckedChange = { on ->
-                            scope.launch { container.prefs.setAutoScan(on) }
-                            ScanScheduler.apply(context, on && settings.folderUri != null)
-                            if (on && Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        },
-                    )
-                }
+            Group("Spending") {
+                SwitchRow(
+                    "Count bank fees as spending",
+                    "Transfer and admin fees go into “Bank Fees”",
+                    settings.includeFeesInBudget,
+                ) { on -> scope.launch { container.prefs.setIncludeFees(on) } }
                 Text(
-                    "Tip: you can always share a screenshot straight from WhatsApp or your gallery to “Budget Tracker” instead.",
+                    "Own transfers (e-wallet top-ups, moving money to savings) are never counted as spending.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
                 )
             }
 
+            Group("Security & privacy") {
+                SettingRow("App lock", lockLabel(settings.lockTimeoutSeconds)) { dialog = "lock" }
+                SwitchRow(
+                    "Block screenshots of this app",
+                    "Also hides the app's content in Recent apps",
+                    settings.blockScreenshots,
+                ) { on -> scope.launch { container.prefs.setBlockScreenshots(on) } }
+                SwitchRow(
+                    "Clear clipboard after pasting",
+                    "So the copied screenshot doesn't linger for other apps",
+                    settings.autoClearClipboard,
+                ) { on -> scope.launch { container.prefs.setAutoClearClipboard(on) } }
+                Text(
+                    "This app has no internet permission: nothing you add can leave the phone unless you export it. " +
+                        "Your data and screenshots are stored encrypted (AES-256) with a key kept in the phone's secure hardware, " +
+                        "and are excluded from Google cloud backups.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
+
             Group("Backup & export") {
                 Text(
-                    "Everything stays on this phone. Back up regularly so you don't lose your history if you change phones.",
+                    "Everything stays on this phone. Make an encrypted backup now and then so you don't lose your history if you change phones.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(16.dp),
                 )
-                SettingRow("Export spreadsheet (CSV)", "Open it in Excel or Google Sheets") { csvExport.launch("budget-${LocalDate.now()}.csv") }
-                SettingRow("Back up everything (ZIP)", "Transactions, categories and screenshots") { zipExport.launch("budget-backup-${LocalDate.now()}.zip") }
-                SettingRow("Restore from backup", "Replaces all current data") { dialog = "restore" }
+                SettingRow("Encrypted backup", "Transactions, categories and screenshots, protected by a passphrase") { dialog = "backupPass" }
+                SettingRow("Restore encrypted backup", "Replaces all current data") { dialog = "restore" }
+                SettingRow("Export spreadsheet (CSV)", "Not encrypted: readable by anyone who gets the file") { dialog = "csv" }
             }
 
             Group("About") {
@@ -291,10 +245,10 @@ fun SettingsScreen(container: AppContainer, onOpenCategories: () -> Unit) {
         )
         "rules" -> AlertDialog(
             onDismissRequest = { dialog = null },
-            title = { Text("Learned recipients") },
+            title = { Text("Remembered recipients") },
             text = {
                 if (rules.isEmpty()) {
-                    Text("When you save a transaction with “Always use this category” ticked, the recipient is remembered here.")
+                    Text("When you save with “Remember” ticked, the recipient and its category are remembered here.")
                 } else {
                     val catById = cats.associateBy { it.id }
                     LazyColumn(Modifier.heightIn(max = 420.dp)) {
@@ -315,13 +269,150 @@ fun SettingsScreen(container: AppContainer, onOpenCategories: () -> Unit) {
         "restore" -> AlertDialog(
             onDismissRequest = { dialog = null },
             title = { Text("Restore backup?") },
-            text = { Text("All current transactions and categories on this phone will be replaced by the backup's contents.") },
+            text = { Text("All current transactions, categories and screenshots on this phone will be replaced by the backup's contents.") },
             confirmButton = {
-                TextButton(onClick = { dialog = null; zipImport.launch(arrayOf("application/zip", "application/octet-stream")) }) { Text("Choose backup") }
+                TextButton(onClick = { dialog = null; backupImport.launch(arrayOf("*/*")) }) { Text("Choose backup file") }
             },
             dismissButton = { TextButton(onClick = { dialog = null }) { Text("Cancel") } },
         )
+        "backupPass" -> PassphraseDialog(
+            title = "Backup passphrase",
+            body = "The backup is encrypted with this passphrase. You'll need it to restore. It can't be recovered if you forget it.",
+            confirmTwice = true,
+            onDismiss = { dialog = null },
+        ) { pass ->
+            dialog = null
+            pendingBackupPass = pass
+            backupExport.launch("budget-${LocalDate.now()}.pbtbackup")
+        }
+        "restorePass" -> PassphraseDialog(
+            title = "Backup passphrase",
+            body = "Enter the passphrase you chose when making this backup.",
+            confirmTwice = false,
+            onDismiss = { dialog = null; restoreUri = null },
+        ) { pass ->
+            dialog = null
+            val uri = restoreUri
+            restoreUri = null
+            if (uri != null) {
+                scope.launch {
+                    runCatching { container.backup.importEncrypted(uri, pass) }
+                        .onSuccess { toast("Restored $it transactions") }
+                        .onFailure { toast(it.message ?: "Restore failed") }
+                    pass.fill(' ')
+                }
+            }
+        }
+        "csv" -> AlertDialog(
+            onDismissRequest = { dialog = null },
+            title = { Text("Export unencrypted?") },
+            text = {
+                Text(
+                    "A CSV file is plain text. Anyone or any app that can open the file can read your transactions. " +
+                        "Use the encrypted backup if you only want a safe copy.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { dialog = null; csvExport.launch("budget-${LocalDate.now()}.csv") }) { Text("Export anyway") }
+            },
+            dismissButton = { TextButton(onClick = { dialog = null }) { Text("Cancel") } },
+        )
+        "lock" -> AlertDialog(
+            onDismissRequest = { dialog = null },
+            title = { Text("Lock the app") },
+            text = {
+                Column {
+                    listOf(0, 60, 300, -1).forEach { secs ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    scope.launch { container.prefs.setLockTimeout(secs) }
+                                    dialog = null
+                                }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = settings.lockTimeoutSeconds == secs, onClick = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(lockLabel(secs))
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { dialog = null }) { Text("Close") } },
+        )
     }
+}
+
+private fun lockLabel(secs: Int) = when {
+    secs < 0 -> "Off (not recommended)"
+    secs == 0 -> "Immediately when you leave the app"
+    secs < 120 -> "After 1 minute away"
+    else -> "After ${secs / 60} minutes away"
+}
+
+@Composable
+private fun SwitchRow(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable { onChange(!checked) }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+/** Passphrase entry. The result is a CharArray so callers can wipe it after use. */
+@Composable
+private fun PassphraseDialog(title: String, body: String, confirmTwice: Boolean, onDismiss: () -> Unit, onConfirm: (CharArray) -> Unit) {
+    var pass by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+    val tooShort = confirmTwice && pass.length < 8
+    val mismatch = confirmTwice && again.isNotEmpty() && again != pass
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(body, style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(
+                    pass, { pass = it }, label = { Text("Passphrase") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    supportingText = { if (confirmTwice) Text("At least 8 characters. A few random words work well.") },
+                )
+                if (confirmTwice) {
+                    OutlinedTextField(
+                        again, { again = it }, label = { Text("Repeat passphrase") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        isError = mismatch,
+                        supportingText = { if (mismatch) Text("Doesn't match") },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = pass.isNotEmpty() && !tooShort && (!confirmTwice || again == pass),
+                onClick = {
+                    val chars = pass.toCharArray()
+                    pass = ""
+                    again = ""
+                    onConfirm(chars)
+                },
+            ) { Text("Continue") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable

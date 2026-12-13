@@ -1,11 +1,13 @@
 package com.phonebudget.tracker.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,8 +15,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -29,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -38,7 +43,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,9 +52,10 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.phonebudget.tracker.data.CategoryEntity
 import com.phonebudget.tracker.data.TransactionEntity
-import com.phonebudget.tracker.data.TxType
-import com.phonebudget.tracker.data.receiptFile
 import com.phonebudget.tracker.domain.Money
+import com.phonebudget.tracker.domain.NBox
+import com.phonebudget.tracker.domain.TxTypes
+import com.phonebudget.tracker.security.EncryptedImage
 import com.phonebudget.tracker.ui.theme.MoneyColors
 import java.time.Instant
 import java.time.ZoneId
@@ -58,38 +64,62 @@ import java.util.Locale
 
 val dayFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, d MMM", Locale.getDefault())
 val dateTimeFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM yyyy, HH:mm", Locale.getDefault())
+val shortDateFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.getDefault())
 
 fun Long.toLocalDate() = Instant.ofEpochMilli(this).atZone(ZoneId.systemDefault()).toLocalDate()
 fun Long.toLocalDateTime() = Instant.ofEpochMilli(this).atZone(ZoneId.systemDefault()).toLocalDateTime()
 
+fun typeEmoji(type: String) = when (type) {
+    TxTypes.FEE -> "🏦"
+    TxTypes.INCOME -> "💰"
+    TxTypes.OWN_TRANSFER -> "🔄"
+    else -> "🧾"
+}
+
+/** Round icon for a transaction: its category emoji, or a type icon. */
 @Composable
-fun ReceiptThumb(imagePath: String?, category: CategoryEntity?, size: Dp = 48.dp) {
-    val context = LocalContext.current
-    val file = remember(imagePath) { receiptFile(context, imagePath) }
+fun TxIcon(tx: TransactionEntity, category: CategoryEntity?, size: Dp = 44.dp) {
+    val bg = category?.let { Color(it.color).copy(alpha = 0.18f) } ?: MaterialTheme.colorScheme.surfaceContainerHigh
     Box(
-        modifier = Modifier
+        Modifier
             .size(size)
-            .clip(RoundedCornerShape(12.dp))
-            .background(category?.let { Color(it.color).copy(alpha = 0.18f) } ?: MaterialTheme.colorScheme.surfaceContainerHigh),
+            .clip(CircleShape)
+            .background(bg),
         contentAlignment = Alignment.Center,
     ) {
-        if (file != null && file.exists()) {
-            AsyncImage(
-                model = file,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Text(category?.emoji ?: "🧾", style = MaterialTheme.typography.titleMedium)
-        }
+        Text(
+            if (tx.type == TxTypes.EXPENSE) category?.emoji ?: "🧾" else typeEmoji(tx.type),
+            style = MaterialTheme.typography.titleMedium,
+        )
     }
 }
 
 @Composable
-fun CategoryBadge(category: CategoryEntity?) {
-    if (category == null) {
-        Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = RoundedCornerShape(6.dp)) {
+fun TypePill(type: String, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) {
+    val (bg, fg) = when (type) {
+        TxTypes.FEE -> MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurfaceVariant
+        TxTypes.INCOME -> MoneyColors.income().copy(alpha = 0.16f) to MoneyColors.income()
+        TxTypes.OWN_TRANSFER -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(50),
+        modifier = modifier.then(if (onClick != null) Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onClick) else Modifier),
+    ) {
+        Text(
+            TxTypes.label(type) + if (onClick != null) " ▾" else "",
+            style = MaterialTheme.typography.labelMedium,
+            color = fg,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+@Composable
+fun CategoryBadge(tx: TransactionEntity, category: CategoryEntity?) {
+    when {
+        tx.needsReview -> Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = RoundedCornerShape(6.dp)) {
             Text(
                 "Needs tagging",
                 style = MaterialTheme.typography.labelSmall,
@@ -97,8 +127,12 @@ fun CategoryBadge(category: CategoryEntity?) {
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             )
         }
-    } else {
-        Text(
+        tx.type != TxTypes.EXPENSE && category == null -> Text(
+            TxTypes.label(tx.type),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        category != null -> Text(
             "${category.emoji} ${category.name}",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -110,15 +144,26 @@ fun CategoryBadge(category: CategoryEntity?) {
 
 @Composable
 fun AmountText(tx: TransactionEntity, modifier: Modifier = Modifier) {
-    val income = tx.type == TxType.INCOME
+    val color = when (tx.type) {
+        TxTypes.INCOME -> MoneyColors.income()
+        TxTypes.OWN_TRANSFER, TxTypes.FEE -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val prefix = when (tx.type) {
+        TxTypes.INCOME -> "+"
+        TxTypes.OWN_TRANSFER -> "⇄ "
+        else -> ""
+    }
     Text(
-        text = (if (income) "+" else "") + if (tx.amountCents == 0L) "—" else Money.format(tx.amountCents, tx.currency),
+        text = prefix + Money.format(tx.amountCents, tx.currency),
         style = MaterialTheme.typography.titleSmall,
         fontWeight = FontWeight.SemiBold,
-        color = if (income) MoneyColors.income() else MaterialTheme.colorScheme.onSurface,
+        color = color,
         modifier = modifier,
     )
 }
+
+fun TransactionEntity.title(): String = merchant.ifBlank { description.ifBlank { TxTypes.label(type) } }
 
 @Composable
 fun TransactionRow(
@@ -126,20 +171,21 @@ fun TransactionRow(
     category: CategoryEntity?,
     onClick: () -> Unit,
     showDate: Boolean = true,
+    indent: Boolean = false,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 10.dp),
+            .padding(start = if (indent) 28.dp else 8.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ReceiptThumb(tx.imagePath, category)
+        TxIcon(tx, category, size = if (indent) 34.dp else 44.dp)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                tx.merchant.ifBlank { tx.description.ifBlank { "Unknown" } },
+                tx.title(),
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
@@ -159,7 +205,7 @@ fun TransactionRow(
                 )
             }
             Spacer(Modifier.height(2.dp))
-            CategoryBadge(category)
+            CategoryBadge(tx, category)
         }
         Spacer(Modifier.width(8.dp))
         AmountText(tx)
@@ -172,8 +218,6 @@ fun SectionCard(modifier: Modifier = Modifier, content: @Composable () -> Unit) 
         modifier = modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
         shape = MaterialTheme.shapes.large,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
     ) {
         Column(Modifier.padding(16.dp)) { content() }
     }
@@ -205,8 +249,7 @@ fun EmptyState(emoji: String, title: String, body: String, modifier: Modifier = 
 @Composable
 fun BudgetBar(fraction: Float, color: Color, modifier: Modifier = Modifier, height: Dp = 8.dp) {
     val track = MaterialTheme.colorScheme.surfaceContainerHighest
-    val over = fraction > 1f
-    val barColor = if (over) MaterialTheme.colorScheme.error else color
+    val barColor = if (fraction > 1f) MaterialTheme.colorScheme.error else color
     Canvas(
         modifier
             .fillMaxWidth()
@@ -219,7 +262,7 @@ fun BudgetBar(fraction: Float, color: Color, modifier: Modifier = Modifier, heig
     }
 }
 
-/** Donut chart with a 2px gap between slices. */
+/** Donut chart with a small gap between slices. */
 @Composable
 fun DonutChart(slices: List<Pair<Float, Color>>, modifier: Modifier = Modifier, thickness: Dp = 22.dp, center: @Composable () -> Unit) {
     val empty = MaterialTheme.colorScheme.surfaceContainerHighest
@@ -247,7 +290,6 @@ fun DonutChart(slices: List<Pair<Float, Color>>, modifier: Modifier = Modifier, 
     }
 }
 
-/** Simple daily bar chart. */
 @Composable
 fun DailyBars(values: List<Long>, highlightIndex: Int?, modifier: Modifier = Modifier) {
     val bar = MaterialTheme.colorScheme.primary
@@ -271,34 +313,80 @@ fun DailyBars(values: List<Long>, highlightIndex: Int?, modifier: Modifier = Mod
     }
 }
 
-/** Pinch-to-zoom / pan image viewer for receipts. */
+/**
+ * Shows an encrypted screenshot at full width, scrolled so the highlighted transaction's row is
+ * centered, with a translucent highlight box. Pinch to zoom, drag to pan.
+ */
 @Composable
-fun ZoomableImage(model: Any?, modifier: Modifier = Modifier) {
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
-    Box(
-        modifier
-            .clip(RoundedCornerShape(0.dp))
-            .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    scale = (scale * zoom).coerceIn(1f, 6f)
-                    offset = if (scale == 1f) Offset.Zero else offset + pan
+fun ScreenshotPane(
+    imageName: String,
+    imageWidth: Int,
+    imageHeight: Int,
+    box: NBox?,
+    modifier: Modifier = Modifier,
+    background: Color = MaterialTheme.colorScheme.surfaceContainer,
+) {
+    val highlight = MaterialTheme.colorScheme.primary
+    BoxWithConstraints(modifier.clipToBounds().background(background)) {
+        val pw = constraints.maxWidth.toFloat()
+        val ph = constraints.maxHeight.toFloat()
+        if (imageWidth <= 0 || imageHeight <= 0 || pw <= 0f || ph <= 0f || !ph.isFinite()) {
+            AsyncImage(
+                model = EncryptedImage(imageName), contentDescription = "Screenshot",
+                contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize(),
+            )
+            return@BoxWithConstraints
+        }
+        val drawH = pw * imageHeight / imageWidth
+        val target = if (box == null) {
+            if (drawH > ph) 0f else (ph - drawH) / 2
+        } else {
+            val cy = (box.t + box.b) / 2 * drawH
+            (ph / 2 - cy).coerceIn(minOf(0f, ph - drawH), maxOf(0f, (ph - drawH) / 2))
+        }
+        val ty by animateFloatAsState(target, label = "scroll")
+        var scale by remember { mutableFloatStateOf(1f) }
+        var pan by remember { mutableStateOf(Offset.Zero) }
+        val density = LocalDensity.current
+        Box(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(imageName) {
+                    detectTransformGestures { _, p, zoom, _ ->
+                        scale = (scale * zoom).coerceIn(1f, 6f)
+                        pan += p
+                        if (scale == 1f) pan = Offset(0f, pan.y)
+                    }
+                }
+                .wrapContentSize(Alignment.TopStart, unbounded = true),
+        ) {
+            Box(
+                Modifier
+                    .requiredSize(with(density) { pw.toDp() }, with(density) { drawH.toDp() })
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = pan.x
+                        translationY = ty + pan.y
+                    },
+            ) {
+                AsyncImage(
+                    model = EncryptedImage(imageName),
+                    contentDescription = "Screenshot",
+                    contentScale = ContentScale.FillBounds,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (box != null) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        val tl = Offset(box.l * size.width + 4f, box.t * size.height)
+                        val sz = Size((box.r - box.l) * size.width - 8f, (box.b - box.t) * size.height)
+                        val r = CornerRadius(12.dp.toPx())
+                        drawRoundRect(highlight.copy(alpha = 0.14f), tl, sz, r)
+                        drawRoundRect(highlight, tl, sz, r, style = Stroke(2.5.dp.toPx()))
+                    }
                 }
             }
-    ) {
-        AsyncImage(
-            model = model,
-            contentDescription = "Receipt",
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                    translationX = offset.x
-                    translationY = offset.y
-                },
-        )
+        }
     }
 }
 

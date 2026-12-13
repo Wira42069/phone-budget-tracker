@@ -1,293 +1,326 @@
 package com.phonebudget.tracker.ingest
 
-import android.Manifest
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Rect
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
-import android.provider.DocumentsContract
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
-import androidx.work.CoroutineWorker
-import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.PeriodicWorkRequestBuilder
-import androidx.work.WorkManager
-import androidx.work.WorkerParameters
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.exifinterface.media.ExifInterface
+import androidx.room.withTransaction
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import com.phonebudget.tracker.BudgetApp
-import com.phonebudget.tracker.MainActivity
-import com.phonebudget.tracker.R
 import com.phonebudget.tracker.data.AppDatabase
+import com.phonebudget.tracker.data.CategoryEntity
 import com.phonebudget.tracker.data.Prefs
+import com.phonebudget.tracker.data.RuleEntity
+import com.phonebudget.tracker.data.SourceImageEntity
 import com.phonebudget.tracker.data.TransactionEntity
-import com.phonebudget.tracker.data.TxSource
-import com.phonebudget.tracker.data.TxType
-import com.phonebudget.tracker.data.receiptsDir
 import com.phonebudget.tracker.domain.Categorizer
-import com.phonebudget.tracker.domain.ReceiptKind
-import com.phonebudget.tracker.domain.ReceiptParser
+import com.phonebudget.tracker.domain.Money
+import com.phonebudget.tracker.domain.NBox
+import com.phonebudget.tracker.domain.OcrLine
+import com.phonebudget.tracker.domain.OcrPage
+import com.phonebudget.tracker.domain.ParseMode
+import com.phonebudget.tracker.domain.ParsedTx
+import com.phonebudget.tracker.domain.StatementParser
+import com.phonebudget.tracker.domain.TxTypes
+import com.phonebudget.tracker.security.EncryptedImageStore
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import java.io.File
+import java.io.ByteArrayInputStream
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 
-/** On-device OCR with ML Kit (bundled Latin model, fully offline). */
-class OcrEngine(private val context: Context) {
+/** On-device OCR with ML Kit (bundled Latin model). Works from memory: no plaintext image is written to disk. */
+class OcrEngine {
     private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
 
-    suspend fun recognize(file: File): String {
-        val image = InputImage.fromFilePath(context, Uri.fromFile(file))
-        val result = recognizer.process(image).await()
-
-        // Bank apps show "Label ........ Value" on one row, but ML Kit often returns the label and
-        // value as separate blocks. Rebuild visual rows from bounding boxes so they stay together.
-        data class L(val text: String, val box: Rect)
-        val lines = result.textBlocks.flatMap { b -> b.lines.mapNotNull { l -> l.boundingBox?.let { L(l.text, it) } } }
-            .sortedBy { it.box.top }
-        val rows = mutableListOf<MutableList<L>>()
-        for (line in lines) {
-            val row = rows.lastOrNull()
-            if (row != null) {
-                val rowCenter = row.map { it.box.exactCenterY() }.average()
-                val rowHeight = row.map { it.box.height() }.average()
-                val tolerance = minOf(rowHeight, line.box.height().toDouble()) * 0.5
-                if (kotlin.math.abs(line.box.exactCenterY() - rowCenter) <= tolerance) {
-                    row += line
-                    continue
+    suspend fun recognize(bytes: ByteArray): OcrPage {
+        val bitmap = decode(bytes) ?: error("Not an image")
+        val rotation = runCatching {
+            ExifInterface(ByteArrayInputStream(bytes)).rotationDegrees
+        }.getOrDefault(0)
+        try {
+            val result = recognizer.process(InputImage.fromBitmap(bitmap, rotation)).await()
+            val lines = result.textBlocks.flatMap { b ->
+                b.lines.mapNotNull { l ->
+                    l.boundingBox?.let { r -> OcrLine(l.text, r.left.toFloat(), r.top.toFloat(), r.right.toFloat(), r.bottom.toFloat()) }
                 }
             }
-            rows += mutableListOf(line)
+            val rotated = rotation == 90 || rotation == 270
+            val w = if (rotated) bitmap.height else bitmap.width
+            val h = if (rotated) bitmap.width else bitmap.height
+            return OcrPage(w, h, lines)
+        } finally {
+            bitmap.recycle()
         }
-        return rows.joinToString("\n") { r -> r.sortedBy { it.box.left }.joinToString("  ") { it.text } }
+    }
+
+    private fun decode(bytes: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 4096) sample *= 2
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
     }
 }
 
-sealed class ImportResult {
-    data class Imported(val id: Long, val needsReview: Boolean) : ImportResult()
-    data class Duplicate(val id: Long) : ImportResult()
-    data object NotReceipt : ImportResult()
-    data class Failed(val message: String) : ImportResult()
+/** One editable row on the Batch Review screen. */
+data class DraftTx(
+    val key: Int,
+    val include: Boolean,
+    val amountText: String,
+    val currency: String,
+    val type: String,
+    val merchant: String,
+    val description: String,
+    val details: String,
+    val categoryId: Long?,
+    val tags: String,
+    val timestamp: Long,
+    val box: NBox?,
+    val parentKey: Int?,
+    val possibleDuplicate: Boolean,
+    val isPersonTransfer: Boolean,
+    val ruleMatched: Boolean,
+    val confidence: Float,
+) {
+    val amountCents: Long? get() = Money.parseToCents(amountText)?.takeIf { it > 0 }
 }
 
-/** Copies an image into app storage, OCRs it, parses it, auto-categorizes it and stores a transaction. */
+/** An imported screenshot waiting for review. The photo is already encrypted on disk. */
+class ImportSession(
+    val id: Long,
+    val imageName: String,
+    val sha256: String,
+    val width: Int,
+    val height: Int,
+    val page: OcrPage,
+    val source: String,
+    val duplicateOf: SourceImageEntity?,
+    mode: ParseMode,
+    val autoMode: ParseMode,
+    drafts: List<DraftTx>,
+) {
+    var mode = mutableStateOf(mode)
+    val drafts = mutableStateListOf<DraftTx>().apply { addAll(drafts) }
+    var nextKey = (drafts.maxOfOrNull { it.key } ?: 0) + 1
+}
+
+sealed class PrepareResult {
+    data class Ready(val session: ImportSession) : PrepareResult()
+    data class Failed(val message: String) : PrepareResult()
+}
+
 class ImportManager(
     private val context: Context,
-    private val db: AppDatabase,
+    private val dbProvider: () -> AppDatabase,
     private val prefs: Prefs,
     private val ocr: OcrEngine,
+    private val images: EncryptedImageStore,
 ) {
-    suspend fun importUri(
-        uri: Uri,
-        source: String,
-        requireFinancial: Boolean,
-        fallbackTime: Long? = null,
-    ): ImportResult = withContext(Dispatchers.IO) {
+    private val db get() = dbProvider()
+
+    /** Screenshots waiting on the Batch Review screen (first = shown now). */
+    val pending = MutableStateFlow<List<ImportSession>>(emptyList())
+
+    suspend fun prepareUri(uri: Uri, source: String): PrepareResult = withContext(Dispatchers.IO) {
+        val bytes = try {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        } catch (e: Exception) {
+            null
+        } ?: return@withContext PrepareResult.Failed("Couldn't open that image")
+        prepareBytes(bytes, source)
+    }
+
+    suspend fun prepareBytes(bytes: ByteArray, source: String): PrepareResult = withContext(Dispatchers.IO) {
         try {
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return@withContext ImportResult.Failed("Could not open image")
             val hash = sha256(bytes)
-            db.transactions().findByHash(hash)?.let { return@withContext ImportResult.Duplicate(it.id) }
+            val duplicateOf = db.images().findByHash(hash)
+            val page = ocr.recognize(bytes)
+            val name = images.save(bytes)
+            val outcome = StatementParser.parse(page)
+            val drafts = toDrafts(outcome.txs, 0)
+            val session = ImportSession(
+                id = System.nanoTime(), imageName = name, sha256 = hash, width = page.width, height = page.height,
+                page = page, source = source, duplicateOf = duplicateOf, mode = outcome.mode, autoMode = outcome.autoMode,
+                drafts = drafts,
+            )
+            pending.value = pending.value + session
+            PrepareResult.Ready(session)
+        } catch (e: Exception) {
+            PrepareResult.Failed(e.message ?: "Couldn't read that image")
+        }
+    }
 
-            val name = "$hash.jpg"
-            val file = File(receiptsDir(context), name)
-            file.writeBytes(bytes)
+    /** Re-reads the screenshot as a list or as a single receipt (user override). */
+    suspend fun reparse(session: ImportSession, mode: ParseMode) = withContext(Dispatchers.Default) {
+        val outcome = StatementParser.parse(session.page, forceMode = mode)
+        val drafts = toDrafts(outcome.txs, session.nextKey)
+        withContext(Dispatchers.Main) {
+            session.mode.value = outcome.mode
+            session.drafts.clear()
+            session.drafts.addAll(drafts)
+            session.nextKey += drafts.size + 1
+        }
+    }
 
-            val text = runCatching { ocr.recognize(file) }.getOrDefault("")
-            val parsed = ReceiptParser.parse(text)
-            if (requireFinancial && !parsed.looksFinancial) {
-                file.delete()
-                return@withContext ImportResult.NotReceipt
+    fun blankDraft(session: ImportSession, currency: String): DraftTx = DraftTx(
+        key = session.nextKey++, include = true, amountText = "", currency = currency, type = TxTypes.EXPENSE,
+        merchant = "", description = "", details = "", categoryId = null, tags = "",
+        timestamp = session.drafts.lastOrNull()?.timestamp ?: System.currentTimeMillis(), box = null, parentKey = null,
+        possibleDuplicate = false, isPersonTransfer = false, ruleMatched = false, confidence = 1f,
+    )
+
+    private suspend fun toDrafts(txs: List<ParsedTx>, firstKey: Int): List<DraftTx> {
+        val settings = prefs.current()
+        val categories = db.categories().all()
+        val rules = db.rules().all()
+        val feeCat = categories.firstOrNull { it.name == Categorizer.BANK_FEES }?.id
+        val incomeCat = categories.firstOrNull { it.name.equals("Income", ignoreCase = true) }?.id
+        val now = System.currentTimeMillis()
+
+        return txs.mapIndexed { i, p ->
+            val rule = findRule(rules, p.merchant)
+            val type = if (rule?.type != null && p.type == TxTypes.EXPENSE) rule.type else p.type
+            val categoryId = when (type) {
+                TxTypes.FEE -> feeCat
+                TxTypes.OWN_TRANSFER -> null
+                TxTypes.INCOME -> rule?.categoryId ?: incomeCat
+                else -> rule?.categoryId?.takeIf { id -> categories.any { it.id == id } } ?: suggest(p, categories)
             }
-
-            val settings = prefs.current()
-            val categories = db.categories().all()
-            val rules = db.rules().all()
-            val merchant = parsed.counterparty.orEmpty()
-            val key = Categorizer.normalizeKey(merchant)
-            val rule = if (key.isEmpty()) null else
-                rules.firstOrNull { it.pattern == key } ?: rules.firstOrNull { it.pattern.length >= 4 && key.contains(it.pattern) }
-            val categoryId = rule?.categoryId?.takeIf { id -> categories.any { it.id == id } }
-                ?: Categorizer.suggest(
-                    merchant, text,
-                    categories.map { c -> c.id to c.keywords.split(',').map { it.trim() }.filter { it.isNotEmpty() } },
-                )
-
-            val description = parsed.note.orEmpty()
-            val needsReview = parsed.amountCents == null || categoryId == null ||
-                (parsed.kind == ReceiptKind.TRANSFER && description.isBlank() && rule == null)
-
-            val tx = TransactionEntity(
-                amountCents = parsed.amountCents ?: 0,
-                currency = parsed.currency ?: settings.currency,
-                type = if (parsed.isIncome) TxType.INCOME else TxType.EXPENSE,
-                kind = parsed.kind.name,
-                merchant = merchant,
-                description = description,
+            val ts = p.dateMillis ?: now
+            val currency = p.currency ?: settings.currency
+            val dup = p.amountCents != null && isPossibleDuplicate(p.amountCents, type, p.merchant, ts, p.dateMillis != null)
+            DraftTx(
+                key = firstKey + i,
+                include = !dup,
+                amountText = p.amountCents?.let { Money.toEditable(it, currency) }.orEmpty(),
+                currency = currency,
+                type = type,
+                merchant = p.merchant,
+                description = p.description.ifBlank { rule?.description.orEmpty() },
+                details = p.details,
                 categoryId = categoryId,
                 tags = rule?.tags.orEmpty(),
-                timestamp = parsed.dateMillis ?: fallbackTime ?: System.currentTimeMillis(),
-                imagePath = name,
-                imageHash = hash,
-                ocrText = text,
-                source = source,
-                needsReview = needsReview,
-                confidence = parsed.confidence,
+                timestamp = ts,
+                box = p.box,
+                parentKey = p.parentIndex?.let { firstKey + it },
+                possibleDuplicate = dup,
+                isPersonTransfer = p.isPersonTransfer,
+                ruleMatched = rule != null,
+                confidence = p.confidence,
             )
-            val id = db.transactions().insert(tx)
-            ImportResult.Imported(id, needsReview)
-        } catch (e: Exception) {
-            ImportResult.Failed(e.message ?: e.javaClass.simpleName)
         }
+    }
+
+    private fun findRule(rules: List<RuleEntity>, merchant: String): RuleEntity? {
+        val key = Categorizer.normalizeKey(merchant)
+        if (key.isEmpty()) return null
+        return rules.firstOrNull { it.pattern == key } ?: rules.firstOrNull { it.pattern.length >= 4 && key.contains(it.pattern) }
+    }
+
+    private fun suggest(p: ParsedTx, categories: List<CategoryEntity>): Long? = Categorizer.suggest(
+        p.merchant, p.details + "\n" + p.merchant,
+        categories.map { c -> c.id to c.keywords.split(',').map { it.trim() }.filter { it.isNotEmpty() } },
+    )
+
+    /** Same amount + type within a day, and a similar (or empty) counterparty: likely an overlapping screenshot. */
+    private suspend fun isPossibleDuplicate(cents: Long, type: String, merchant: String, ts: Long, exactDate: Boolean): Boolean {
+        val window = if (exactDate) 36L * 3600_000 else 6L * 3600_000
+        return db.transactions().between(ts - window, ts + window).any { t ->
+            t.amountCents == cents && t.type == type &&
+                (Categorizer.similarity(t.merchant, merchant) >= 0.7f || (t.merchant.isBlank() && merchant.isBlank()))
+        }
+    }
+
+    /** Saves the checked rows. Rows still missing a category or a transfer description go to the inbox. */
+    suspend fun commit(session: ImportSession, rememberRules: Boolean): Int = withContext(Dispatchers.IO) {
+        val chosen = session.drafts.filter { it.include && it.amountCents != null }
+        if (chosen.isEmpty()) {
+            discard(session)
+            return@withContext 0
+        }
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            val imageId = db.images().insert(
+                SourceImageEntity(
+                    fileName = session.imageName, sha256 = session.sha256, width = session.width, height = session.height,
+                    ocrText = session.page.fullText, parseMode = session.mode.value.name,
+                )
+            )
+            val ids = mutableMapOf<Int, Long>()
+            for (d in chosen) {
+                val needsReview = d.type == TxTypes.EXPENSE &&
+                    (d.categoryId == null || (d.isPersonTransfer && d.description.isBlank() && !d.ruleMatched))
+                val tx = TransactionEntity(
+                    sourceImageId = imageId,
+                    parentId = d.parentKey?.let { ids[it] },
+                    amountCents = d.amountCents!!,
+                    currency = d.currency,
+                    type = d.type,
+                    merchant = d.merchant.trim(),
+                    description = d.description.trim(),
+                    details = d.details,
+                    categoryId = d.categoryId,
+                    tags = Categorizer.joinTags(Categorizer.splitTags(d.tags)),
+                    timestamp = d.timestamp,
+                    box = d.box?.encode(),
+                    source = session.source,
+                    needsReview = needsReview,
+                    confidence = d.confidence,
+                    createdAt = now,
+                    updatedAt = now,
+                )
+                ids[d.key] = db.transactions().insert(tx)
+                if (rememberRules && tx.type == TxTypes.EXPENSE) {
+                    val learned = RuleEntity(
+                        pattern = Categorizer.normalizeKey(tx.merchant), categoryId = tx.categoryId, type = tx.type, tags = tx.tags,
+                    )
+                    if (tx.merchant.isNotBlank() && tx.categoryId != null) db.rules().upsert(learned)
+                }
+            }
+        }
+        finish(session)
+        chosen.size
+    }
+
+    fun discard(session: ImportSession) {
+        images.delete(session.imageName)
+        finish(session)
+    }
+
+    private fun finish(session: ImportSession) {
+        pending.value = pending.value.filter { it.id != session.id }
     }
 
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 }
 
-data class ScanResult(val imported: Int, val needsReview: Int, val skipped: Int, val error: String? = null)
-
-/**
- * Watches the WhatsApp "Sent" images folder through the Storage Access Framework.
- * WhatsApp puts a .nomedia file there, so MediaStore can't see these images; SAF can.
- */
-class FolderScanner(
-    private val context: Context,
-    private val prefs: Prefs,
-    private val importer: ImportManager,
-) {
-    private val mutex = Mutex()
-
-    suspend fun scan(): ScanResult = mutex.withLock {
-        withContext(Dispatchers.IO) {
-            val settings = prefs.current()
-            val tree = settings.folderUri?.let(Uri::parse) ?: return@withContext ScanResult(0, 0, 0, "No folder selected")
-            try {
-                val treeDocId = DocumentsContract.getTreeDocumentId(tree)
-                val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, treeDocId)
-                data class Doc(val id: String, val modified: Long)
-                val docs = mutableListOf<Doc>()
-                context.contentResolver.query(
-                    children,
-                    arrayOf(
-                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                        DocumentsContract.Document.COLUMN_MIME_TYPE,
-                        DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-                    ),
-                    null, null, null,
-                )?.use { c ->
-                    while (c.moveToNext()) {
-                        val mime = c.getString(1).orEmpty()
-                        val modified = c.getLong(2)
-                        if (mime.startsWith("image/") && modified > settings.lastScanWatermark) {
-                            docs += Doc(c.getString(0), modified)
-                        }
-                    }
-                } ?: return@withContext ScanResult(0, 0, 0, "Folder not readable. Pick it again in Settings.")
-
-                var imported = 0
-                var review = 0
-                var skipped = 0
-                var watermark = settings.lastScanWatermark
-                for (doc in docs.sortedBy { it.modified }.take(60)) {
-                    val uri = DocumentsContract.buildDocumentUriUsingTree(tree, doc.id)
-                    when (val r = importer.importUri(uri, TxSource.FOLDER, requireFinancial = true, fallbackTime = doc.modified)) {
-                        is ImportResult.Imported -> { imported++; if (r.needsReview) review++ }
-                        else -> skipped++
-                    }
-                    watermark = maxOf(watermark, doc.modified)
-                    prefs.setWatermark(watermark)
-                }
-                ScanResult(imported, review, skipped)
-            } catch (e: SecurityException) {
-                ScanResult(0, 0, 0, "Permission to the folder was lost. Pick it again in Settings.")
-            } catch (e: Exception) {
-                ScanResult(0, 0, 0, e.message ?: "Scan failed")
-            }
+object Clipboard {
+    /** The first image on the clipboard, if any. */
+    fun imageUri(context: Context): Uri? {
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: return null
+        val clip = cm.primaryClip ?: return null
+        for (i in 0 until clip.itemCount) {
+            val uri = clip.getItemAt(i).uri ?: continue
+            val type = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+            if (type?.startsWith("image/") == true || clip.description.hasMimeType("image/*")) return uri
         }
+        return null
     }
 
-    companion object {
-        /** Where WhatsApp keeps images you sent (Android 11+). Used as the picker's starting point. */
-        fun whatsAppSentInitialUri(): Uri = DocumentsContract.buildDocumentUri(
-            "com.android.externalstorage.documents",
-            "primary:Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/Sent",
-        )
-    }
-}
-
-class ScanWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
-    override suspend fun doWork(): Result {
-        val container = (applicationContext as BudgetApp).container
-        val result = container.scanner.scan()
-        if (result.imported > 0) Notifications.newImports(applicationContext, result.imported, result.needsReview)
-        return Result.success()
-    }
-}
-
-object ScanScheduler {
-    private const val WORK = "whatsapp-folder-scan"
-
-    fun apply(context: Context, enabled: Boolean) {
-        val wm = WorkManager.getInstance(context)
-        if (enabled) {
-            wm.enqueueUniquePeriodicWork(
-                WORK,
-                ExistingPeriodicWorkPolicy.KEEP,
-                PeriodicWorkRequestBuilder<ScanWorker>(15, TimeUnit.MINUTES).build(),
-            )
-        } else {
-            wm.cancelUniqueWork(WORK)
-        }
-    }
-}
-
-object Notifications {
-    private const val CHANNEL = "imports"
-    const val EXTRA_OPEN = "open"
-    const val OPEN_INBOX = "inbox"
-
-    fun createChannel(context: Context) {
-        val nm = context.getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, "New receipts", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "Receipts imported from WhatsApp that need tagging"
-            }
-        )
-    }
-
-    fun newImports(context: Context, count: Int, needsReview: Int) {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
-        val intent = Intent(context, MainActivity::class.java).apply {
-            putExtra(EXTRA_OPEN, OPEN_INBOX)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pi = PendingIntent.getActivity(context, 1, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val title = if (count == 1) "1 new receipt from WhatsApp" else "$count new receipts from WhatsApp"
-        val text = if (needsReview > 0) "$needsReview need a category or description. Tap to tag." else "Auto-categorized. Tap to check."
-        val n = NotificationCompat.Builder(context, CHANNEL)
-            .setSmallIcon(R.drawable.ic_stat_receipt)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setContentIntent(pi)
-            .setAutoCancel(true)
-            .build()
-        try {
-            NotificationManagerCompat.from(context).notify(42, n)
-        } catch (_: SecurityException) {
+    fun clear(context: Context) {
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 28) cm.clearPrimaryClip() else cm.setPrimaryClip(ClipData.newPlainText("", ""))
         }
     }
 }

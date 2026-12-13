@@ -13,44 +13,57 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import com.phonebudget.tracker.security.DatabaseKey
 import kotlinx.coroutines.flow.Flow
-
-object TxType {
-    const val EXPENSE = "EXPENSE"
-    const val INCOME = "INCOME"
-}
+import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 
 object TxSource {
-    const val SHARE = "SHARE"
-    const val FOLDER = "WHATSAPP_FOLDER"
-    const val PICKER = "GALLERY"
+    const val PASTE = "CLIPBOARD_PASTE"
+    const val PICKER = "PHOTO_PICKER"
+    const val SHARE = "SHARE_INTENT"
     const val MANUAL = "MANUAL"
 }
 
+/** One imported screenshot. A screenshot can produce many transactions. */
+@Entity(tableName = "source_images", indices = [Index("sha256")])
+data class SourceImageEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    /** File name inside filesDir/vault (AES-256-GCM encrypted). */
+    val fileName: String,
+    val sha256: String,
+    val width: Int,
+    val height: Int,
+    val ocrText: String,
+    val parseMode: String,
+    val importedAt: Long = System.currentTimeMillis(),
+)
+
 @Entity(
     tableName = "transactions",
-    indices = [Index(value = ["imageHash"], unique = true), Index("timestamp"), Index("needsReview")],
+    indices = [Index("timestamp"), Index("needsReview"), Index("sourceImageId"), Index("parentId")],
 )
 data class TransactionEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val sourceImageId: Long? = null,
+    /** For FEE rows: the payment this fee belongs to. */
+    val parentId: Long? = null,
     /** Amount x 100 (see Money). Always positive; [type] says direction. */
     val amountCents: Long,
     val currency: String,
-    val type: String = TxType.EXPENSE,
-    /** TRANSFER / RECEIPT / OTHER / MANUAL */
-    val kind: String,
+    /** EXPENSE / FEE / INCOME / OWN_TRANSFER (see TxTypes). */
+    val type: String,
     /** Store, merchant or transfer recipient. */
     val merchant: String = "",
     /** "What was this for?" */
     val description: String = "",
+    /** Extra lines read from the screenshot (reference numbers, sub-titles, items). */
+    val details: String = "",
     val categoryId: Long? = null,
     /** Comma separated, normalized tags without '#'. */
     val tags: String = "",
     val timestamp: Long,
-    /** File name inside filesDir/receipts. */
-    val imagePath: String? = null,
-    val imageHash: String? = null,
-    val ocrText: String = "",
+    /** Normalized l,t,r,b rectangle on the source image. */
+    val box: String? = null,
     val source: String,
     val needsReview: Boolean,
     val confidence: Float = 0f,
@@ -76,14 +89,16 @@ data class CategoryEntity(
 data class RuleEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val pattern: String,
-    val categoryId: Long,
+    val categoryId: Long?,
+    val type: String? = null,
+    val description: String = "",
     val tags: String = "",
     val updatedAt: Long = System.currentTimeMillis(),
 )
 
 @Dao
 interface TransactionDao {
-    @Query("SELECT * FROM transactions ORDER BY timestamp DESC")
+    @Query("SELECT * FROM transactions ORDER BY timestamp DESC, id DESC")
     fun observeAll(): Flow<List<TransactionEntity>>
 
     @Query("SELECT * FROM transactions WHERE needsReview = 1 ORDER BY timestamp DESC")
@@ -95,11 +110,14 @@ interface TransactionDao {
     @Query("SELECT * FROM transactions WHERE id = :id")
     suspend fun get(id: Long): TransactionEntity?
 
-    @Query("SELECT * FROM transactions WHERE imageHash = :hash LIMIT 1")
-    suspend fun findByHash(hash: String): TransactionEntity?
+    @Query("SELECT * FROM transactions WHERE timestamp BETWEEN :from AND :to")
+    suspend fun between(from: Long, to: Long): List<TransactionEntity>
 
     @Query("SELECT * FROM transactions ORDER BY timestamp DESC")
     suspend fun all(): List<TransactionEntity>
+
+    @Query("SELECT COUNT(*) FROM transactions WHERE sourceImageId = :imageId")
+    suspend fun countForImage(imageId: Long): Int
 
     @Insert
     suspend fun insert(tx: TransactionEntity): Long
@@ -113,13 +131,37 @@ interface TransactionDao {
     @Delete
     suspend fun delete(tx: TransactionEntity)
 
+    @Query("UPDATE transactions SET parentId = NULL WHERE parentId = :id")
+    suspend fun unlinkChildren(id: Long)
+
     @Query("UPDATE transactions SET categoryId = NULL, needsReview = 1 WHERE categoryId = :categoryId")
     suspend fun clearCategory(categoryId: Long)
 
-    @Query("UPDATE transactions SET needsReview = 0 WHERE needsReview = 1 AND categoryId IS NOT NULL")
-    suspend fun markCategorizedReviewed()
-
     @Query("DELETE FROM transactions")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface SourceImageDao {
+    @Query("SELECT * FROM source_images WHERE id = :id")
+    suspend fun get(id: Long): SourceImageEntity?
+
+    @Query("SELECT * FROM source_images WHERE sha256 = :hash ORDER BY importedAt LIMIT 1")
+    suspend fun findByHash(hash: String): SourceImageEntity?
+
+    @Query("SELECT * FROM source_images")
+    suspend fun all(): List<SourceImageEntity>
+
+    @Insert
+    suspend fun insert(img: SourceImageEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(list: List<SourceImageEntity>)
+
+    @Delete
+    suspend fun delete(img: SourceImageEntity)
+
+    @Query("DELETE FROM source_images")
     suspend fun deleteAll()
 }
 
@@ -175,17 +217,24 @@ interface RuleDao {
 }
 
 @Database(
-    entities = [TransactionEntity::class, CategoryEntity::class, RuleEntity::class],
+    entities = [SourceImageEntity::class, TransactionEntity::class, CategoryEntity::class, RuleEntity::class],
     version = 1,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun transactions(): TransactionDao
+    abstract fun images(): SourceImageDao
     abstract fun categories(): CategoryDao
     abstract fun rules(): RuleDao
 
     companion object {
-        fun build(context: Context): AppDatabase =
-            Room.databaseBuilder(context, AppDatabase::class.java, "budget.db").build()
+        /** Encrypted (SQLCipher, AES-256) database. The passphrase is protected by the Android Keystore. */
+        fun build(context: Context): AppDatabase {
+            System.loadLibrary("sqlcipher")
+            val factory = SupportOpenHelperFactory(DatabaseKey.passphrase(context))
+            return Room.databaseBuilder(context, AppDatabase::class.java, "vault.db")
+                .openHelperFactory(factory)
+                .build()
+        }
     }
 }

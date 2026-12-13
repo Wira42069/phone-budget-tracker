@@ -9,6 +9,8 @@ import java.util.Locale
 data class CategorySeed(val name: String, val emoji: String, val color: Long, val keywords: List<String>)
 
 object Categorizer {
+    const val BANK_FEES = "Bank Fees"
+    private val NON_WORD = Regex("[^\\p{L}\\d ]")
 
     val seeds = listOf(
         CategorySeed(
@@ -62,10 +64,14 @@ object Categorizer {
         CategorySeed(
             "Entertainment", "🎬", 0xFF5E35B1,
             listOf(
-                "cinema", "xxi", "cgv", "cinepolis", "netflix", "spotify", "youtube", "disney", "vidio", "steam",
-                "playstation", "game", "karaoke", "konser", "concert", "tiket",
+                "cinema", "xxi", "cgv", "cinepolis", "steam", "playstation", "game", "karaoke", "konser", "concert", "tiket",
             ),
         ),
+        CategorySeed(
+            "Subscriptions", "🔁", 0xFF26A69A,
+            listOf("netflix", "spotify", "youtube premium", "youtube", "disney", "vidio", "icloud", "google one", "apple.com", "chatgpt", "openai", "prime video", "langganan"),
+        ),
+        CategorySeed(BANK_FEES, "🏦", 0xFF90A4AE, listOf("biaya admin", "admin fee", "biaya transfer", "biaya transaksi", "transfer fee")),
         CategorySeed("Housing", "🏠", 0xFF6D4C41, listOf("kos", "kost", "sewa", "rent", "apartemen", "apartment", "ipl")),
         CategorySeed("Family & Friends", "👨‍👩‍👧", 0xFF00897B, emptyList()),
         CategorySeed("Personal Care", "💇", 0xFFF06292, listOf("salon", "barber", "barbershop", "spa", "laundry", "gym", "fitness")),
@@ -97,6 +103,26 @@ object Categorizer {
             }
         }
         return bestId
+    }
+
+    /** 0..1 similarity of two merchant names (normalized Levenshtein), used for duplicate detection. */
+    fun similarity(a: String, b: String): Float {
+        val x = normalizeKey(a).replace(NON_WORD, "")
+        val y = normalizeKey(b).replace(NON_WORD, "")
+        if (x.isEmpty() && y.isEmpty()) return 1f
+        if (x.isEmpty() || y.isEmpty()) return 0f
+        if (x == y || x.contains(y) || y.contains(x)) return 1f
+        val dp = IntArray(y.length + 1) { it }
+        for (i in 1..x.length) {
+            var prev = dp[0]
+            dp[0] = i
+            for (j in 1..y.length) {
+                val tmp = dp[j]
+                dp[j] = minOf(dp[j] + 1, dp[j - 1] + 1, prev + if (x[i - 1] == y[j - 1]) 0 else 1)
+                prev = tmp
+            }
+        }
+        return 1f - dp[y.length].toFloat() / maxOf(x.length, y.length)
     }
 
     fun normalizeTag(raw: String): String =

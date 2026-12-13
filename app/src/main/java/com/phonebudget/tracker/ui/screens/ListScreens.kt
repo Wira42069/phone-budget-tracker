@@ -2,10 +2,6 @@
 
 package com.phonebudget.tracker.ui.screens
 
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,8 +21,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -42,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,24 +48,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phonebudget.tracker.AppContainer
-import com.phonebudget.tracker.data.TxSource
-import com.phonebudget.tracker.data.TxType
-import com.phonebudget.tracker.data.receiptFile
+import com.phonebudget.tracker.data.SourceImageEntity
 import com.phonebudget.tracker.domain.Categorizer
 import com.phonebudget.tracker.domain.Money
+import com.phonebudget.tracker.domain.NBox
+import com.phonebudget.tracker.domain.TxTypes
 import com.phonebudget.tracker.ui.components.AmountText
 import com.phonebudget.tracker.ui.components.EmptyState
-import com.phonebudget.tracker.ui.components.ReceiptThumb
+import com.phonebudget.tracker.ui.components.ScreenshotPane
 import com.phonebudget.tracker.ui.components.TransactionRow
-import com.phonebudget.tracker.ui.components.ZoomableImage
+import com.phonebudget.tracker.ui.components.TxIcon
 import com.phonebudget.tracker.ui.components.dateTimeFormat
 import com.phonebudget.tracker.ui.components.dayFormat
+import com.phonebudget.tracker.ui.components.title
 import com.phonebudget.tracker.ui.components.toLocalDate
 import com.phonebudget.tracker.ui.components.toLocalDateTime
 
@@ -87,7 +85,7 @@ fun InboxScreen(container: AppContainer, onOpenTx: (Long) -> Unit) {
     ) { p ->
         if (items.isEmpty()) {
             Box(Modifier.padding(p).fillMaxSize(), contentAlignment = Alignment.Center) {
-                EmptyState("🎉", "All caught up", "New receipts and transfers that are missing a category or a description show up here.")
+                EmptyState("🎉", "All caught up", "Transfers and payments that are missing a category or a “what was it for” show up here.")
             }
             return@Scaffold
         }
@@ -97,7 +95,7 @@ fun InboxScreen(container: AppContainer, onOpenTx: (Long) -> Unit) {
         ) {
             item {
                 Text(
-                    "Tap a transfer to add what it was for. Your answers teach the app to auto-categorize the same recipient next time.",
+                    "Tap one to add what it was for. Tick “remember” and the same recipient is filled in automatically next time.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -112,7 +110,7 @@ fun InboxScreen(container: AppContainer, onOpenTx: (Long) -> Unit) {
                         .clickable { onOpenTx(tx.id) },
                 ) {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        ReceiptThumb(tx.imagePath, cat, size = 72.dp)
+                        TxIcon(tx, cat)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
@@ -128,9 +126,8 @@ fun InboxScreen(container: AppContainer, onOpenTx: (Long) -> Unit) {
                             )
                             Spacer(Modifier.height(6.dp))
                             val missing = buildList {
-                                if (tx.amountCents == 0L) add("amount")
                                 if (tx.categoryId == null) add("category")
-                                if (tx.description.isBlank()) add("description")
+                                if (tx.description.isBlank()) add("what it was for")
                             }
                             if (missing.isNotEmpty()) {
                                 Text(
@@ -148,30 +145,32 @@ fun InboxScreen(container: AppContainer, onOpenTx: (Long) -> Unit) {
     }
 }
 
+private val typeFilters = listOf(TxTypes.EXPENSE, TxTypes.FEE, TxTypes.INCOME, TxTypes.OWN_TRANSFER)
+
 @Composable
 fun TransactionsScreen(
     container: AppContainer,
     onOpenTx: (Long) -> Unit,
     onAddManual: () -> Unit,
-    onImportUris: (List<Uri>, String) -> Unit,
+    onPaste: () -> Unit,
+    onPick: () -> Unit,
 ) {
     val txs by container.repo.transactions.collectAsStateWithLifecycle(emptyList())
     val cats by container.repo.categories.collectAsStateWithLifecycle(emptyList())
     val catById = remember(cats) { cats.associateBy { it.id } }
     var query by rememberSaveable { mutableStateOf("") }
     var categoryFilter by rememberSaveable { mutableStateOf<Long?>(null) }
+    var typeFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var untaggedOnly by rememberSaveable { mutableStateOf(false) }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris ->
-        if (uris.isNotEmpty()) onImportUris(uris, TxSource.PICKER)
-    }
-
-    val filtered = remember(txs, query, categoryFilter, untaggedOnly, catById) {
+    val filtered = remember(txs, query, categoryFilter, typeFilter, untaggedOnly, catById) {
         val q = query.trim().lowercase().removePrefix("#")
         txs.filter { t ->
             (categoryFilter == null || t.categoryId == categoryFilter) &&
-                (!untaggedOnly || t.needsReview || t.categoryId == null) &&
+                (typeFilter == null || t.type == typeFilter) &&
+                (!untaggedOnly || t.needsReview) &&
                 (q.isEmpty() || t.merchant.lowercase().contains(q) || t.description.lowercase().contains(q) ||
+                    t.details.lowercase().contains(q) ||
                     Categorizer.splitTags(t.tags).any { it.contains(q) } ||
                     (t.categoryId?.let { catById[it]?.name?.lowercase()?.contains(q) } ?: false))
         }
@@ -188,24 +187,25 @@ fun TransactionsScreen(
         },
         floatingActionButton = {
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SmallFloatingActionButton(onClick = onAddManual) { Icon(Icons.Filled.Create, "Add manually") }
+                SmallFloatingActionButton(onClick = onAddManual) { Icon(Icons.Filled.Create, "Type one in") }
+                SmallFloatingActionButton(onClick = onPick) { Icon(Icons.Filled.AddPhotoAlternate, "Pick a photo") }
                 ExtendedFloatingActionButton(
-                    onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                    icon = { Icon(Icons.Filled.Add, null) },
-                    text = { Text("Screenshot") },
+                    onClick = onPaste,
+                    icon = { Icon(Icons.Filled.ContentPaste, null) },
+                    text = { Text("Paste") },
                 )
             }
         },
     ) { p ->
         LazyColumn(
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = p.calculateTopPadding(), bottom = p.calculateBottomPadding() + 140.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = p.calculateTopPadding(), bottom = p.calculateBottomPadding() + 200.dp),
         ) {
             item {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
                     modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("Search merchant, note or #tag") },
+                    placeholder = { Text("Search name, note or #tag") },
                     leadingIcon = { Icon(Icons.Filled.Search, null) },
                     trailingIcon = {
                         if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Filled.Clear, "Clear") }
@@ -220,6 +220,16 @@ fun TransactionsScreen(
                     item {
                         FilterChip(selected = untaggedOnly, onClick = { untaggedOnly = !untaggedOnly }, label = { Text("🏷️ Needs tagging") })
                     }
+                    items(typeFilters) { t ->
+                        FilterChip(
+                            selected = typeFilter == t,
+                            onClick = { typeFilter = if (typeFilter == t) null else t },
+                            label = { Text(TxTypes.label(t)) },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(cats, key = { it.id }) { c ->
                         FilterChip(
                             selected = categoryFilter == c.id,
@@ -235,15 +245,15 @@ fun TransactionsScreen(
                     EmptyState(
                         "🧾",
                         if (txs.isEmpty()) "No transactions yet" else "Nothing matches",
-                        if (txs.isEmpty()) "Share a screenshot from WhatsApp, or tap Screenshot to pick one from your gallery." else "Try a different search or filter.",
+                        if (txs.isEmpty()) "Copy a screenshot of your bank's transaction list and tap Paste." else "Try a different search or filter.",
                     )
                 }
             }
-            if (filtered.isNotEmpty() && (query.isNotBlank() || categoryFilter != null) && currency != null) {
+            if (filtered.isNotEmpty() && (query.isNotBlank() || categoryFilter != null || typeFilter != null) && currency != null) {
                 item {
-                    val total = filtered.filter { it.type == TxType.EXPENSE && it.currency == currency }.sumOf { it.amountCents }
+                    val total = filtered.filter { it.currency == currency }.sumOf { it.amountCents }
                     Text(
-                        "${filtered.size} transactions · ${Money.format(total, currency)} spent",
+                        "${filtered.size} transactions · ${Money.format(total, currency)}",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(vertical = 8.dp),
@@ -260,25 +270,39 @@ fun TransactionsScreen(
                     )
                 }
                 items(list, key = { it.id }) { tx ->
-                    TransactionRow(tx, tx.categoryId?.let { catById[it] }, onClick = { onOpenTx(tx.id) }, showDate = false)
+                    TransactionRow(
+                        tx, tx.categoryId?.let { catById[it] }, onClick = { onOpenTx(tx.id) }, showDate = false,
+                        indent = tx.parentId != null && list.any { it.id == tx.parentId },
+                    )
                 }
             }
         }
     }
 }
 
+/** Full-screen screenshot with the transaction's row highlighted. */
 @Composable
-fun ImageViewerScreen(name: String, onBack: () -> Unit) {
-    val context = LocalContext.current
-    val file = remember(name) { receiptFile(context, name) }
+fun ImageViewerScreen(container: AppContainer, txId: Long, onBack: () -> Unit) {
+    var image by remember { mutableStateOf<SourceImageEntity?>(null) }
+    var box by remember { mutableStateOf<NBox?>(null) }
+    var label by remember { mutableStateOf("") }
+    LaunchedEffect(txId) {
+        val tx = container.repo.get(txId) ?: return@LaunchedEffect
+        image = container.repo.image(tx.sourceImageId)
+        box = tx.box?.let { NBox.decode(it) }
+        label = tx.title() + " · " + Money.format(tx.amountCents, tx.currency)
+    }
     Box(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        ZoomableImage(file, Modifier.fillMaxSize())
-        IconButton(onClick = onBack, modifier = Modifier.statusBarsPadding().padding(8.dp)) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White)
+        image?.let { img ->
+            ScreenshotPane(img.fileName, img.width, img.height, box, Modifier.fillMaxSize(), background = Color.Black)
+        }
+        Row(Modifier.statusBarsPadding().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White) }
+            Text(label, color = Color.White, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

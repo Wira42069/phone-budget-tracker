@@ -1,8 +1,5 @@
 package com.phonebudget.tracker.domain
 
-import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.LocalTime
 import java.time.ZoneId
 
 enum class ReceiptKind { TRANSFER, RECEIPT, OTHER }
@@ -30,7 +27,7 @@ object ReceiptParser {
 
     fun parse(raw: String, zone: ZoneId = ZoneId.systemDefault()): ParsedReceipt {
         val lines = raw.lines()
-            .map { it.replace(' ', ' ').replace(Regex("\\s+"), " ").trim() }
+            .map { normalizeMoneyText(it).replace(Regex("\\s+"), " ").trim() }
             .filter { it.isNotEmpty() }
         val lower = lines.map { it.lowercase() }
         val all = lower.joinToString("\n")
@@ -50,7 +47,7 @@ object ReceiptParser {
         val amount = best?.takeIf { it.score >= 2 }
         val counterparty = findCounterparty(lines, lower, kind)
         val note = findLabelValue(lines, lower, NOTE_LABELS)?.takeIf { it.any(Char::isLetterOrDigit) }
-        val date = findDate(lines, zone)
+        val date = Dates.findDateMillis(lines, zone)
 
         val confidence = when {
             amount == null -> 0f
@@ -90,7 +87,7 @@ object ReceiptParser {
         Regex("(?i)(rp\\.?|idr|usd|us\\$|s\\$|sgd|rm|myr|thb|฿|php|₱|eur|€|gbp|£|jpy|¥|vnd|₫|aud|a\\$|\\$)\\s*:?\\s*-?\\s*$")
     private val CURRENCY_AFTER = Regex("(?i)^\\s*(idr|rp|usd|sgd|myr|thb|baht|php|eur|gbp|jpy|vnd|aud)(?![a-z])")
 
-    private fun currencyCode(sym: String): String? = when (sym.lowercase().trimEnd('.')) {
+    internal fun currencyCode(sym: String): String? = when (sym.lowercase().trimEnd('.')) {
         "rp", "idr" -> "IDR"
         "usd", "us$", "$" -> "USD"
         "s$", "sgd" -> "SGD"
@@ -112,7 +109,7 @@ object ReceiptParser {
             val low = lower[i]
             val prevLow = lower.getOrNull(i - 1)
             val prevIsLabel = prevLow != null && !prevLow.any { it.isDigit() }
-            val skip = dateSpans(line) + timeSpans(line)
+            val skip = Dates.spans(line)
 
             val lineTotal = TOTAL_RE.containsMatchIn(low)
             val lineNeg = NEG_RE.containsMatchIn(low)
@@ -193,7 +190,7 @@ object ReceiptParser {
         (COUNTERPARTY_LABELS + NOTE_LABELS).any { low == it || low.startsWith("$it:") } ||
             TOTAL_RE.containsMatchIn(low) || low.contains("rp")
 
-    private val BANK_NAMES = setOf(
+    internal val BANK_NAMES = setOf(
         "bca", "bank bca", "bri", "bank bri", "bni", "bank bni", "mandiri", "bank mandiri", "btn", "cimb",
         "cimb niaga", "permata", "danamon", "ocbc", "jago", "bank jago", "seabank", "bsi", "gopay", "ovo",
         "dana", "shopeepay", "linkaja", "jenius", "blu", "bank",
@@ -235,7 +232,7 @@ object ReceiptParser {
     private val DATE_LIKE = Regex("\\d{1,4}[/\\-.]\\d{1,2}[/\\-.]\\d{2,4}")
 
     /** Strips account numbers / separators and returns a tidy name, or null if not name-like. */
-    private fun cleanName(raw: String): String? {
+    internal fun cleanName(raw: String): String? {
         var s = raw.replace(Regex("\\d[\\d\\s\\-*xX]{3,}\\d"), " ") // account numbers, masked numbers
             .replace(Regex("[|•·]"), " ")
             .replace(Regex("\\(.*?\\)"), " ")
@@ -253,106 +250,24 @@ object ReceiptParser {
         return s
     }
 
-    private fun titleCase(s: String): String = s.lowercase().split(" ").joinToString(" ") { w ->
+    internal fun titleCase(s: String): String = s.lowercase().split(" ").joinToString(" ") { w ->
         if (w.length <= 3 && w in setOf("pt", "cv", "tbk", "bca", "bri", "bni", "btn", "atm", "qris", "ovo", "kfc"))
             w.uppercase() else w.replaceFirstChar { it.titlecase() }
     }
 
-    // ---------------------------------------------------------------- date
-
-    private val MONTHS = mapOf(
-        "jan" to 1, "januari" to 1, "january" to 1,
-        "feb" to 2, "februari" to 2, "february" to 2, "pebruari" to 2,
-        "mar" to 3, "maret" to 3, "march" to 3,
-        "apr" to 4, "april" to 4,
-        "mei" to 5, "may" to 5,
-        "jun" to 6, "juni" to 6, "june" to 6,
-        "jul" to 7, "juli" to 7, "july" to 7,
-        "agu" to 8, "agt" to 8, "ags" to 8, "agustus" to 8, "aug" to 8, "august" to 8,
-        "sep" to 9, "sept" to 9, "september" to 9,
-        "okt" to 10, "oktober" to 10, "oct" to 10, "october" to 10,
-        "nov" to 11, "november" to 11, "nopember" to 11,
-        "des" to 12, "desember" to 12, "dec" to 12, "december" to 12,
-    )
-    private val DMY = Regex("(?<!\\d)(\\d{1,2})[/\\-.](\\d{1,2})[/\\-.](\\d{4}|\\d{2})(?!\\d)")
-    private val YMD = Regex("(?<!\\d)(\\d{4})[/\\-.](\\d{1,2})[/\\-.](\\d{1,2})(?!\\d)")
-    private val D_MON_Y = Regex("(?<!\\d)(\\d{1,2})[\\s\\-/]*([A-Za-z]{3,9})\\.?[\\s\\-/,]*(\\d{4}|\\d{2})(?!\\d)")
-    private val MON_D_Y = Regex("(?<![A-Za-z])([A-Za-z]{3,9})\\.?\\s+(\\d{1,2}),?\\s+(\\d{4})(?!\\d)")
-    private val TIME_COLON = Regex("(?<!\\d)([01]?\\d|2[0-3]):([0-5]\\d)(?::([0-5]\\d))?(?!\\d)")
-    private val TIME_DOT_TZ = Regex("(?i)(?<!\\d)([01]?\\d|2[0-3])\\.([0-5]\\d)(?:\\.([0-5]\\d))?\\s*(wib|wita|wit|am|pm)")
-
-    private fun dateMatches(line: String): List<Pair<IntRange, LocalDate>> {
-        val out = mutableListOf<Pair<IntRange, LocalDate>>()
-        YMD.findAll(line).forEach { m ->
-            val (y, mo, d) = m.destructured
-            safeDate(y.toInt(), mo.toInt(), d.toInt())?.let { out += m.range to it }
-        }
-        DMY.findAll(line).forEach { m ->
-            if (out.any { it.first.first <= m.range.last && m.range.first <= it.first.last }) return@forEach
-            val (d, mo, y) = m.destructured
-            var day = d.toInt()
-            var month = mo.toInt()
-            if (month > 12 && day <= 12) { val t = day; day = month; month = t }
-            safeDate(fixYear(y), month, day)?.let { out += m.range to it }
-        }
-        D_MON_Y.findAll(line).forEach { m ->
-            val (d, mon, y) = m.destructured
-            val month = MONTHS[mon.lowercase()] ?: return@forEach
-            safeDate(fixYear(y), month, d.toInt())?.let { out += m.range to it }
-        }
-        MON_D_Y.findAll(line).forEach { m ->
-            val (mon, d, y) = m.destructured
-            val month = MONTHS[mon.lowercase()] ?: return@forEach
-            safeDate(y.toInt(), month, d.toInt())?.let { out += m.range to it }
-        }
-        return out
-    }
-
-    private fun dateSpans(line: String): List<IntRange> = dateMatches(line).map { it.first }
-
-    private fun timeSpans(line: String): List<IntRange> =
-        TIME_COLON.findAll(line).map { it.range }.toList() + TIME_DOT_TZ.findAll(line).map { it.range }.toList()
-
-    private fun fixYear(y: String): Int = if (y.length == 2) 2000 + y.toInt() else y.toInt()
-
-    private fun safeDate(y: Int, m: Int, d: Int): LocalDate? {
-        if (y !in 2000..2100 || m !in 1..12 || d !in 1..31) return null
-        return runCatching { LocalDate.of(y, m, d) }.getOrNull()
-    }
-
-    private fun findTime(line: String): LocalTime? {
-        val m = TIME_COLON.find(line) ?: TIME_DOT_TZ.find(line) ?: return null
-        var h = m.groupValues[1].toInt()
-        val min = m.groupValues[2].toInt()
-        val sec = m.groupValues[3].toIntOrNull() ?: 0
-        val ampm = if (m.groups.size > 4) m.groups[4]?.value?.lowercase() else null
-        if (ampm == "pm" && h < 12) h += 12
-        if (ampm == "am" && h == 12) h = 0
-        return runCatching { LocalTime.of(h, min, sec) }.getOrNull()
-    }
-
-    private fun findDate(lines: List<String>, zone: ZoneId): Long? {
-        for (i in lines.indices) {
-            val date = dateMatches(lines[i]).firstOrNull()?.second ?: continue
-            val time = findTime(lines[i]) ?: lines.getOrNull(i + 1)?.let { findTime(it) } ?: LocalTime.NOON
-            return LocalDateTime.of(date, time).atZone(zone).toInstant().toEpochMilli()
-        }
-        return null
-    }
-
     // ---------------------------------------------------------------- keyword sets
 
-    private fun kw(words: List<String>) =
+    internal fun kw(words: List<String>) =
         Regex("(?<![\\p{L}\\d])(" + words.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) } + ")(?![\\p{L}])")
 
-    private val TOTAL_RE = kw(
+    internal val TOTAL_RE = kw(
         listOf(
             "grand total", "total bayar", "total pembayaran", "total transfer", "total tagihan", "total",
             "jumlah", "nominal", "amount", "sebesar", "nilai transaksi", "tagihan", "you paid", "paid",
             "total amount", "jumlah transfer", "jumlah bayar",
         )
     )
-    private val NEG_RE = kw(
+    internal val NEG_RE = kw(
         listOf(
             "subtotal", "sub total", "sub-total", "diskon", "discount", "potongan", "hemat", "pajak", "tax",
             "ppn", "service", "kembali", "kembalian", "change", "tunai", "cash", "saldo", "balance", "biaya",
@@ -360,14 +275,14 @@ object ReceiptParser {
             "item", "dpp", "limit", "sisa", "saldo akhir", "available",
         )
     )
-    private val ID_RE = kw(
+    internal val ID_RE = kw(
         listOf(
             "rek", "rekening", "no", "nomor", "ref", "referensi", "reference", "id transaksi", "transaction id",
             "akun", "account", "va", "virtual account", "telp", "phone", "hp", "npwp", "kode", "code", "trx",
             "nik", "kartu", "card", "id", "nomor referensi", "no ref",
         )
     )
-    private val TRANSFER_RE = kw(
+    internal val TRANSFER_RE = kw(
         listOf(
             "transfer", "trf", "berhasil", "sukses", "successful", "penerima", "rekening tujuan", "bank tujuan",
             "beneficiary", "recipient", "bi-fast", "bifast", "bi fast", "rtol", "m-transfer", "livin", "brimo",
@@ -381,7 +296,7 @@ object ReceiptParser {
             "ppn", "item", "harga", "diskon", "kembali", "kembalian", "tunai", "npwp", "invoice", "total item", "member",
         )
     )
-    private val INCOME_RE = kw(
+    internal val INCOME_RE = kw(
         listOf(
             "dana masuk", "uang masuk", "transfer masuk", "you received", "received from", "diterima dari",
             "incoming transfer", "menerima", "terima uang",

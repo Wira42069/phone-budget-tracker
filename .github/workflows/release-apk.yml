@@ -1,4 +1,4 @@
-name: Build & release APK
+name: Build, test & release APK
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -41,26 +41,82 @@ jobs:
       - name: Unit tests
         run: ./gradlew --no-daemon testDebugUnitTest
 
-      - name: Build release APK
+      - name: Build release, debug and test APKs
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           VERSION_CODE: ${{ github.run_number }}
-        run: ./gradlew --no-daemon assembleRelease
+        run: ./gradlew --no-daemon assembleRelease assembleDebug assembleDebugAndroidTest
 
-      - name: Rename APK
+      - name: Audit APK (no network, no storage, not debuggable, no backup)
+        run: bash .github/scripts/audit-apk.sh app/build/outputs/apk/release/app-release.apk
+
+      - name: Collect APKs
         run: |
-          mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk "dist/BudgetTracker-v1.0.${{ github.run_number }}.apk"
-          ls -la dist
+          mkdir -p apks/release apks/debug apks/androidTest
+          cp app/build/outputs/apk/release/app-release.apk "apks/release/PhoneBudgetTracker-v1.0.${{ github.run_number }}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk apks/debug/
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk apks/androidTest/
+          (cd apks/release && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apks
+          path: apks/
+          retention-days: 7
 
       - name: Upload test reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-reports
-          path: app/build/reports/tests/
+          path: app/build/reports/
+
+  emulator:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: apks
+          path: apks
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: OCR test + release smoke launch on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash .github/scripts/emulator-checks.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-logs
+          path: emulator-logs/
+
+  release:
+    needs: [build, emulator]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apks
+          path: apks
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -68,9 +124,16 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: Budget Tracker v1.0.${{ github.run_number }}
           make_latest: true
-          files: dist/*.apk
+          files: |
+            apks/release/*.apk
+            apks/release/SHA256SUMS.txt
           body: |
             **Install on your phone:** open this page on your Android phone, tap the `.apk` file below, then tap **Install**.
             (First time only: allow your browser to "Install unknown apps" when Android asks.)
+
+            **Privacy:** this app has no internet permission (checked automatically on every build), keeps its database and
+            screenshots encrypted on the phone, and is excluded from cloud backups.
+
+            Verify the download: `sha256sum` should match `SHA256SUMS.txt`.
 
             Built from ${{ github.sha }}.

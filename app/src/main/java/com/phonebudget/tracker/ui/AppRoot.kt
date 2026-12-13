@@ -1,6 +1,9 @@
 package com.phonebudget.tracker.ui
 
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -9,7 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
@@ -39,6 +42,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.phonebudget.tracker.AppContainer
+import com.phonebudget.tracker.data.TxSource
+import com.phonebudget.tracker.ui.screens.ReviewScreen
 import com.phonebudget.tracker.ui.screens.CategoriesScreen
 import com.phonebudget.tracker.ui.screens.DashboardScreen
 import com.phonebudget.tracker.ui.screens.EditorScreen
@@ -52,7 +57,7 @@ private data class Tab(val route: String, val label: String, val icon: ImageVect
 
 private val tabs = listOf(
     Tab("dashboard", "Overview", Icons.Filled.Home),
-    Tab("inbox", "Inbox", Icons.Filled.Email),
+    Tab("inbox", "To tag", Icons.Filled.Inbox),
     Tab("transactions", "History", Icons.AutoMirrored.Filled.List),
     Tab("settings", "Settings", Icons.Filled.Settings),
 )
@@ -63,7 +68,13 @@ fun AppRoot(
     navRequests: MutableStateFlow<String?>,
     importing: MutableStateFlow<Int>,
     onImportUris: (List<Uri>, String) -> Unit,
+    onPaste: () -> Unit,
 ) {
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
+        if (uris.isNotEmpty()) onImportUris(uris, TxSource.PICKER)
+    }
+    val onPick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route
@@ -120,6 +131,9 @@ fun AppRoot(
                     onOpenInbox = { goTab("inbox") },
                     onOpenSettings = { goTab("settings") },
                     onSeeAll = { goTab("transactions") },
+                    onPaste = onPaste,
+                    onPick = onPick,
+                    onAddManual = { nav.navigate("edit/0") },
                 )
             }
             composable("inbox") {
@@ -130,7 +144,8 @@ fun AppRoot(
                     container = container,
                     onOpenTx = { nav.navigate("edit/$it") },
                     onAddManual = { nav.navigate("edit/0") },
-                    onImportUris = onImportUris,
+                    onPaste = onPaste,
+                    onPick = onPick,
                 )
             }
             composable("settings") {
@@ -144,11 +159,14 @@ fun AppRoot(
                     container = container,
                     id = entry.arguments?.getLong("id") ?: 0L,
                     onBack = { if (!nav.popBackStack()) goTab("dashboard") },
-                    onOpenImage = { name -> nav.navigate("image/$name") },
+                    onOpenImage = { txId -> nav.navigate("image/$txId") },
                 )
             }
-            composable("image/{name}") { entry ->
-                ImageViewerScreen(name = entry.arguments?.getString("name").orEmpty(), onBack = { nav.popBackStack() })
+            composable("image/{id}", arguments = listOf(navArgument("id") { type = NavType.LongType })) { entry ->
+                ImageViewerScreen(container = container, txId = entry.arguments?.getLong("id") ?: 0L, onBack = { nav.popBackStack() })
+            }
+            composable("review") {
+                ReviewScreen(container = container, onDone = { if (!nav.popBackStack()) goTab("dashboard") })
             }
         }
     }
@@ -162,7 +180,7 @@ fun AppRoot(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     CircularProgressIndicator(Modifier.size(28.dp))
-                    Text(if (importCount == 1) "Reading receipt…" else "Reading $importCount receipts…")
+                    Text(if (importCount == 1) "Reading screenshot on this phone…" else "Reading $importCount screenshots…")
                 }
             }
         }

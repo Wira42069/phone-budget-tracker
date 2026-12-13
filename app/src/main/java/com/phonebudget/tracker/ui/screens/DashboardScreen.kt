@@ -18,7 +18,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -43,9 +49,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phonebudget.tracker.AppContainer
 import com.phonebudget.tracker.data.AppSettings
 import com.phonebudget.tracker.data.CategoryEntity
-import com.phonebudget.tracker.data.TxType
 import com.phonebudget.tracker.domain.BudgetPeriod
 import com.phonebudget.tracker.domain.Money
+import com.phonebudget.tracker.domain.TxTypes
 import com.phonebudget.tracker.ui.components.BudgetBar
 import com.phonebudget.tracker.ui.components.ColorDot
 import com.phonebudget.tracker.ui.components.DailyBars
@@ -66,6 +72,9 @@ fun DashboardScreen(
     onOpenInbox: () -> Unit,
     onOpenSettings: () -> Unit,
     onSeeAll: () -> Unit,
+    onPaste: () -> Unit,
+    onPick: () -> Unit,
+    onAddManual: () -> Unit,
 ) {
     val txs by container.repo.transactions.collectAsStateWithLifecycle(emptyList())
     val cats by container.repo.categories.collectAsStateWithLifecycle(emptyList())
@@ -82,9 +91,12 @@ fun DashboardScreen(
     }
     val sameCurrency = inPeriod.filter { it.currency == settings.currency }
     val otherCurrency = inPeriod.size - sameCurrency.size
-    val expenses = sameCurrency.filter { it.type == TxType.EXPENSE }
+    // Own transfers (e-wallet top-ups, moving money between your accounts) are never spending.
+    val expenses = sameCurrency.filter { TxTypes.isSpending(it.type, settings.includeFeesInBudget) }
     val spent = expenses.sumOf { it.amountCents }
-    val income = sameCurrency.filter { it.type == TxType.INCOME }.sumOf { it.amountCents }
+    val income = sameCurrency.filter { it.type == TxTypes.INCOME }.sumOf { it.amountCents }
+    val fees = sameCurrency.filter { it.type == TxTypes.FEE }.sumOf { it.amountCents }
+    val moved = sameCurrency.filter { it.type == TxTypes.OWN_TRANSFER }.sumOf { it.amountCents }
     val byCategory = remember(expenses, catById) {
         expenses.groupBy { it.categoryId }
             .map { (id, list) -> CategorySpend(id?.let { catById[it] }, list.sumOf { it.amountCents }) }
@@ -126,7 +138,8 @@ fun DashboardScreen(
                     }
                 }
             }
-            item { SpentCard(spent, income, settings, onOpenSettings) }
+            item { SpentCard(spent, income, fees, moved, settings, onOpenSettings) }
+            item { AddRow(onPaste, onPick, onAddManual) }
             if (reviewCount > 0) {
                 item {
                     Surface(
@@ -160,9 +173,9 @@ fun DashboardScreen(
                 item {
                     SectionCard {
                         EmptyState(
-                            "📸",
+                            "📋",
                             "No spending yet this period",
-                            "Share a receipt or bank transfer screenshot from WhatsApp to “Budget Tracker”, or point the app at your WhatsApp Sent folder in Settings.",
+                            "Screenshot your bank app's transaction list or a receipt, copy it, then tap Paste. One screenshot can hold many transactions.",
                         )
                     }
                 }
@@ -208,7 +221,28 @@ fun DashboardScreen(
 }
 
 @Composable
-private fun SpentCard(spent: Long, income: Long, settings: AppSettings, onOpenSettings: () -> Unit) {
+private fun AddRow(onPaste: () -> Unit, onPick: () -> Unit, onAddManual: () -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = onPaste, modifier = Modifier.weight(1.3f)) {
+            Icon(Icons.Filled.ContentPaste, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Paste")
+        }
+        FilledTonalButton(onClick = onPick, modifier = Modifier.weight(1.3f)) {
+            Icon(Icons.Filled.AddPhotoAlternate, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Photo")
+        }
+        OutlinedButton(onClick = onAddManual, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Filled.Edit, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Type")
+        }
+    }
+}
+
+@Composable
+private fun SpentCard(spent: Long, income: Long, fees: Long, moved: Long, settings: AppSettings, onOpenSettings: () -> Unit) {
     val budget = settings.monthlyBudgetCents
     SectionCard {
         Text("Spent", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -249,6 +283,13 @@ private fun SpentCard(spent: Long, income: Long, settings: AppSettings, onOpenSe
                 style = MaterialTheme.typography.bodySmall,
                 color = MoneyColors.income(),
             )
+        }
+        val extras = buildList {
+            if (fees > 0) add("Bank fees ${Money.format(fees, settings.currency)}" + if (settings.includeFeesInBudget) " (included)" else " (not included)")
+            if (moved > 0) add("Moved to own accounts ${Money.format(moved, settings.currency)} (not spending)")
+        }
+        extras.forEach {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
