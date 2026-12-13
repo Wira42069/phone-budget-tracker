@@ -73,8 +73,8 @@ object Money {
 
 private val GROUPED = Regex("^\\d{1,3}([.,]\\d{3})+$")
 private val SUPERSCRIPTS = Regex("[⁰¹²³⁴⁵⁶⁷⁸⁹°º]+")
-// "25.00000" = "25.000" followed by superscript decimals "00" that OCR glued onto the number.
-private val GLUED_DECIMALS = Regex("(?<![\\d.,])(\\d{1,3}(?:([.,])\\d{3})*[.,]\\d{3})(\\d{2})(?![\\d.,])")
+// "25.00000" / "2.5000" = "25.000" / "2.500" followed by superscript cents ("00", or just one "0") that OCR glued on.
+private val GLUED_DECIMALS = Regex("(?<![\\d.,])(\\d{1,3}(?:([.,])\\d{3})*[.,]\\d{3})(\\d{1,2})(?![\\d.,])")
 
 /**
  * Cleans OCR money text before parsing: non-breaking spaces, superscript cents ("Rp 25.000⁰⁰"),

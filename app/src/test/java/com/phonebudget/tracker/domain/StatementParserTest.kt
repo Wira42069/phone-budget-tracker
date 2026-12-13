@@ -45,10 +45,10 @@ class StatementParserTest {
             addAll(detail("Top-up e-money", 726f))
             addAll(detail("6000000000000001", 758f))
             add(seg("04 Dec 2026", 40f, 830f, 220f, 24f))
-            addAll(anchor("Pay Bill/Top-up", "-Rp 19.490", 880f))
+            addAll(anchor("Pay Bill/Top-up", "Rp 19.4900", 880f)) // as ML Kit really reads it: sign lost, one cent digit glued
             addAll(detail("Pembayaran Tokopedia", 916f))
             addAll(detail("8800000000000002", 948f))
-            addAll(anchor("Fee", "-Rp 1.000", 1010f))
+            addAll(anchor("Fee", "- Rp 1.0000", 1010f))
             addAll(detail("Biaya transaksi bank", 1046f))
             addAll(detail("Pembayaran Tokopedia", 1078f))
             addAll(detail("8800000000000002", 1110f))
@@ -151,6 +151,13 @@ class StatementParserTest {
     @Test fun moneyTextNormalization() {
         assertEquals(2_500_000L, parseAmountToCents(normalizeMoneyText("25.000⁰⁰").trim()))
         assertEquals("Rp 25.000,00", normalizeMoneyText("Rp 25.00000"))
+        // Real ML Kit output on the fixture: often only one superscript zero gets glued on.
+        assertEquals("Rp 2.500,0", normalizeMoneyText("Rp 2.5000"))
+        assertEquals(1_949_000L, parseAmountToCents(normalizeMoneyText("19.4900")))
+        assertEquals(100_000L, parseAmountToCents(normalizeMoneyText("1.0000")))
+        // Things that aren't glued cents stay untouched.
+        assertEquals("1234567890", normalizeMoneyText("1234567890"))
+        assertEquals("12.12.2026", normalizeMoneyText("12.12.2026"))
         assertEquals("-Rp 1.000", normalizeMoneyText("−Rp 1.000"))
     }
 
