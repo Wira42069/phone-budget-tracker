@@ -126,6 +126,49 @@ class BudgetRepository(private val db: AppDatabase, private val images: Encrypte
         deleteImageIfOrphan(tx.sourceImageId)
     }
 
+    suspend fun deleteMany(txs: List<TransactionEntity>) {
+        if (txs.isEmpty()) return
+        val ids = txs.map { it.id }
+        db.withTransaction {
+            ids.chunked(500).forEach { chunk ->
+                txDao.unlinkChildrenFor(chunk)
+                txDao.deleteByIds(chunk)
+            }
+        }
+        txs.mapNotNull { it.sourceImageId }.distinct().forEach { deleteImageIfOrphan(it) }
+    }
+
+    suspend fun updateCategory(ids: List<Long>, categoryId: Long?) {
+        if (ids.isEmpty()) return
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            ids.chunked(500).forEach { chunk ->
+                txDao.updateCategoryForIds(chunk, categoryId, now)
+            }
+        }
+    }
+
+    suspend fun updateType(ids: List<Long>, type: String) {
+        if (ids.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val clearCategory = type == TxTypes.OWN_TRANSFER
+        db.withTransaction {
+            ids.chunked(500).forEach { chunk ->
+                txDao.updateTypeForIds(chunk, type, clearCategory, now)
+            }
+        }
+    }
+
+    suspend fun markReviewed(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            ids.chunked(500).forEach { chunk ->
+                txDao.markReviewedForIds(chunk, now)
+            }
+        }
+    }
+
     private suspend fun deleteImageIfOrphan(imageId: Long?) {
         val img = image(imageId) ?: return
         if (txDao.countForImage(img.id) == 0) {

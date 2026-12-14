@@ -28,6 +28,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccessTime
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
@@ -35,10 +37,13 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,8 +58,10 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -84,12 +91,14 @@ import com.phonebudget.tracker.domain.Money
 import com.phonebudget.tracker.domain.NBox
 import com.phonebudget.tracker.domain.TxTypes
 import com.phonebudget.tracker.ui.components.ScreenshotPane
-import com.phonebudget.tracker.ui.components.dateTimeFormat
+import com.phonebudget.tracker.ui.components.shortDateFormat
 import com.phonebudget.tracker.ui.components.toLocalDateTime
 import kotlinx.coroutines.launch
 import java.time.Instant
+import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
 @Composable
 fun EditorScreen(
@@ -119,11 +128,17 @@ fun EditorScreen(
     var rememberRule by remember { mutableStateOf(true) }
     var showOcr by remember { mutableStateOf(false) }
     var showDate by remember { mutableStateOf(false) }
+    var showTime by remember { mutableStateOf(false) }
+    var showCurrencyMenu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var amountError by remember { mutableStateOf(false) }
 
     LaunchedEffect(id) {
         val tx = if (id != 0L) container.repo.get(id) else null
+        if (id != 0L && tx == null) {
+            onBack()
+            return@LaunchedEffect
+        }
         val s = container.prefs.current()
         original = tx
         currency = tx?.currency ?: s.currency
@@ -187,7 +202,15 @@ fun EditorScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (id == 0L) "Add transaction" else "Review & tag") },
+                title = {
+                    Text(
+                        when {
+                            id == 0L -> "Add transaction"
+                            original?.needsReview == true -> "Review & tag"
+                            else -> "Edit transaction"
+                        },
+                    )
+                },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
                 actions = {
                     if (original != null) IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Filled.Delete, "Delete") }
@@ -205,7 +228,7 @@ fun EditorScreen(
                         .imePadding()
                         .padding(16.dp)
                         .height(52.dp),
-                ) { Text("Save", style = MaterialTheme.typography.titleMedium) }
+                ) { Text(if (original == null) "Save" else "Save changes", style = MaterialTheme.typography.titleMedium) }
             }
         },
     ) { p ->
@@ -248,18 +271,41 @@ fun EditorScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            OutlinedTextField(
-                value = amountText,
-                onValueChange = { amountText = it; amountError = false },
-                label = { Text("Amount") },
-                prefix = { Text(Money.symbol(currency) + " ") },
-                isError = amountError,
-                supportingText = { if (amountError) Text("Enter an amount") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
-                singleLine = true,
-                textStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { amountText = it; amountError = false },
+                    label = { Text("Amount") },
+                    prefix = { Text(Money.symbol(currency) + " ") },
+                    isError = amountError,
+                    supportingText = { if (amountError) Text("Enter an amount") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
+                    modifier = Modifier.weight(1f),
+                )
+                Box(Modifier.padding(top = 8.dp)) {
+                    OutlinedButton(
+                        onClick = { showCurrencyMenu = true },
+                        modifier = Modifier.height(56.dp),
+                        shape = MaterialTheme.shapes.extraSmall,
+                    ) {
+                        Text(currency, style = MaterialTheme.typography.titleSmall)
+                        Icon(Icons.Filled.ArrowDropDown, "Currency")
+                    }
+                    DropdownMenu(expanded = showCurrencyMenu, onDismissRequest = { showCurrencyMenu = false }) {
+                        Money.supportedCurrencies.forEach { code ->
+                            DropdownMenuItem(
+                                text = { Text("$code (${Money.symbol(code)})") },
+                                onClick = {
+                                    currency = code
+                                    showCurrencyMenu = false
+                                },
+                            )
+                        }
+                    }
+                }
+            }
 
             OutlinedTextField(
                 value = merchant,
@@ -324,10 +370,18 @@ fun EditorScreen(
                 }
             }
 
-            OutlinedButton(onClick = { showDate = true }, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Filled.DateRange, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(timestamp.toLocalDateTime().format(dateTimeFormat))
+            val localDt = timestamp.toLocalDateTime()
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = { showDate = true }, modifier = Modifier.weight(1.3f)) {
+                    Icon(Icons.Filled.DateRange, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(localDt.format(shortDateFormat))
+                }
+                OutlinedButton(onClick = { showTime = true }, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Filled.AccessTime, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(localDt.format(DateTimeFormatter.ofPattern("HH:mm")))
+                }
             }
 
             if (merchant.isNotBlank() && categoryId != null && type == TxTypes.EXPENSE) {
@@ -374,6 +428,18 @@ fun EditorScreen(
                     }
                 }
             }
+
+            if (original != null) {
+                OutlinedButton(
+                    onClick = { confirmDelete = true },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.Delete, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Delete transaction")
+                }
+            }
             Spacer(Modifier.height(8.dp))
         }
     }
@@ -397,6 +463,29 @@ fun EditorScreen(
             },
             dismissButton = { TextButton(onClick = { showDate = false }) { Text("Cancel") } },
         ) { DatePicker(state = state) }
+    }
+
+    if (showTime) {
+        val zone = ZoneId.systemDefault()
+        val current = timestamp.toLocalDateTime()
+        val timeState = rememberTimePickerState(
+            initialHour = current.hour,
+            initialMinute = current.minute,
+            is24Hour = true,
+        )
+        AlertDialog(
+            onDismissRequest = { showTime = false },
+            title = { Text("Select time") },
+            text = { TimePicker(state = timeState) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val newTime = LocalTime.of(timeState.hour, timeState.minute)
+                    timestamp = current.toLocalDate().atTime(newTime).atZone(zone).toInstant().toEpochMilli()
+                    showTime = false
+                }) { Text("OK") }
+            },
+            dismissButton = { TextButton(onClick = { showTime = false }) { Text("Cancel") } },
+        )
     }
 
     if (confirmDelete) {

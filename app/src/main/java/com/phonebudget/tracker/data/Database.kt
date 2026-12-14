@@ -131,8 +131,23 @@ interface TransactionDao {
     @Delete
     suspend fun delete(tx: TransactionEntity)
 
+    @Query("DELETE FROM transactions WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
+
     @Query("UPDATE transactions SET parentId = NULL WHERE parentId = :id")
     suspend fun unlinkChildren(id: Long)
+
+    @Query("UPDATE transactions SET parentId = NULL WHERE parentId IN (:ids)")
+    suspend fun unlinkChildrenFor(ids: List<Long>)
+
+    @Query("UPDATE transactions SET categoryId = :categoryId, updatedAt = :updatedAt WHERE id IN (:ids)")
+    suspend fun updateCategoryForIds(ids: List<Long>, categoryId: Long?, updatedAt: Long)
+
+    @Query("UPDATE transactions SET type = :type, categoryId = CASE WHEN :clearCategory THEN NULL ELSE categoryId END, updatedAt = :updatedAt WHERE id IN (:ids)")
+    suspend fun updateTypeForIds(ids: List<Long>, type: String, clearCategory: Boolean, updatedAt: Long)
+
+    @Query("UPDATE transactions SET needsReview = 0, updatedAt = :updatedAt WHERE id IN (:ids)")
+    suspend fun markReviewedForIds(ids: List<Long>, updatedAt: Long)
 
     @Query("UPDATE transactions SET categoryId = NULL, needsReview = 1 WHERE categoryId = :categoryId")
     suspend fun clearCategory(categoryId: Long)

@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -36,7 +37,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,6 +52,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phonebudget.tracker.AppContainer
 import com.phonebudget.tracker.data.AppSettings
 import com.phonebudget.tracker.data.CategoryEntity
+import com.phonebudget.tracker.data.TransactionEntity
 import com.phonebudget.tracker.domain.BudgetPeriod
 import com.phonebudget.tracker.domain.Money
 import com.phonebudget.tracker.domain.TxTypes
@@ -59,8 +63,10 @@ import com.phonebudget.tracker.ui.components.DonutChart
 import com.phonebudget.tracker.ui.components.EmptyState
 import com.phonebudget.tracker.ui.components.SectionCard
 import com.phonebudget.tracker.ui.components.TransactionRow
+import com.phonebudget.tracker.ui.components.title
 import com.phonebudget.tracker.ui.components.toLocalDate
 import com.phonebudget.tracker.ui.theme.MoneyColors
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 
 private data class CategorySpend(val category: CategoryEntity?, val cents: Long)
@@ -76,11 +82,13 @@ fun DashboardScreen(
     onPick: () -> Unit,
     onAddManual: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val txs by container.repo.transactions.collectAsStateWithLifecycle(emptyList())
     val cats by container.repo.categories.collectAsStateWithLifecycle(emptyList())
     val settings by container.prefs.settings.collectAsStateWithLifecycle(AppSettings())
     val reviewCount by container.repo.needsReviewCount.collectAsStateWithLifecycle(0)
     var offset by rememberSaveable { mutableIntStateOf(0) }
+    var deleteTarget by remember { mutableStateOf<TransactionEntity?>(null) }
 
     val period = remember(settings.cycleStartDay, offset) { BudgetPeriod.forOffset(settings.cycleStartDay, offset) }
     val catById = remember(cats) { cats.associateBy { it.id } }
@@ -204,7 +212,12 @@ fun DashboardScreen(
                     }
                 }
                 items(sameCurrency.take(6), key = { it.id }) { tx ->
-                    TransactionRow(tx, tx.categoryId?.let { catById[it] }, onClick = { onOpenTx(tx.id) })
+                    TransactionRow(
+                        tx = tx,
+                        category = tx.categoryId?.let { catById[it] },
+                        onClick = { onOpenTx(tx.id) },
+                        onDelete = { deleteTarget = tx },
+                    )
                 }
             }
             if (otherCurrency > 0) {
@@ -217,6 +230,23 @@ fun DashboardScreen(
                 }
             }
         }
+    }
+
+    deleteTarget?.let { tx ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("Delete transaction?") },
+            text = {
+                Text("Remove “${tx.title()}” (${Money.format(tx.amountCents, tx.currency)})? The screenshot is deleted too once no other transaction uses it.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteTarget = null
+                    scope.launch { container.repo.delete(tx) }
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel") } },
+        )
     }
 }
 

@@ -1,9 +1,13 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@file:OptIn(
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class,
+)
 
 package com.phonebudget.tracker.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,7 +17,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,10 +28,23 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.Category
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -36,6 +55,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -43,17 +63,21 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.phonebudget.tracker.AppContainer
+import com.phonebudget.tracker.data.CategoryEntity
 import com.phonebudget.tracker.data.SourceImageEntity
+import com.phonebudget.tracker.data.TransactionEntity
 import com.phonebudget.tracker.domain.Categorizer
 import com.phonebudget.tracker.domain.Money
 import com.phonebudget.tracker.domain.NBox
@@ -68,19 +92,73 @@ import com.phonebudget.tracker.ui.components.dayFormat
 import com.phonebudget.tracker.ui.components.title
 import com.phonebudget.tracker.ui.components.toLocalDate
 import com.phonebudget.tracker.ui.components.toLocalDateTime
+import kotlinx.coroutines.launch
 
 @Composable
 fun InboxScreen(container: AppContainer, onOpenTx: (Long) -> Unit) {
+    val scope = rememberCoroutineScope()
     val items by container.repo.needsReview.collectAsStateWithLifecycle(emptyList())
     val cats by container.repo.categories.collectAsStateWithLifecycle(emptyList())
     val catById = remember(cats) { cats.associateBy { it.id } }
 
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(setOf<Long>()) }
+    var deleteTargets by remember { mutableStateOf<List<TransactionEntity>>(emptyList()) }
+    var showBulkCategory by remember { mutableStateOf(false) }
+
+    LaunchedEffect(items) {
+        val valid = items.mapTo(HashSet()) { it.id }
+        val pruned = selectedIds.filterTo(HashSet()) { it in valid }
+        if (pruned.size != selectedIds.size) selectedIds = pruned
+        if (items.isEmpty()) selectMode = false
+    }
+
+    fun exitSelection() {
+        selectMode = false
+        selectedIds = emptySet()
+    }
+
+    fun toggleSelect(id: Long) {
+        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+    }
+
+    val selectedTxs = remember(items, selectedIds) { items.filter { it.id in selectedIds } }
+
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("Needs tagging", fontWeight = FontWeight.SemiBold) },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
+            if (selectMode) {
+                TopAppBar(
+                    navigationIcon = { IconButton(onClick = ::exitSelection) { Icon(Icons.Filled.Close, "Cancel selection") } },
+                    title = { Text("${selectedIds.size} selected", fontWeight = FontWeight.SemiBold) },
+                    actions = {
+                        IconButton(onClick = {
+                            selectedIds = if (selectedIds.size == items.size) emptySet() else items.mapTo(HashSet()) { it.id }
+                        }) { Icon(Icons.Filled.SelectAll, "Select all") }
+                        if (selectedIds.isNotEmpty()) {
+                            IconButton(onClick = { showBulkCategory = true }) { Icon(Icons.Filled.Category, "Set category") }
+                            IconButton(onClick = {
+                                val ids = selectedIds.toList()
+                                exitSelection()
+                                scope.launch { container.repo.markReviewed(ids) }
+                            }) { Icon(Icons.Filled.DoneAll, "Mark as tagged") }
+                            IconButton(onClick = { deleteTargets = selectedTxs }) {
+                                Icon(Icons.Filled.Delete, "Delete selected", tint = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                )
+            } else {
+                TopAppBar(
+                    title = { Text("Needs tagging", fontWeight = FontWeight.SemiBold) },
+                    actions = {
+                        if (items.isNotEmpty()) {
+                            IconButton(onClick = { selectMode = true }) { Icon(Icons.Filled.Checklist, "Select transactions") }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                )
+            }
         },
     ) { p ->
         if (items.isEmpty()) {
@@ -95,21 +173,42 @@ fun InboxScreen(container: AppContainer, onOpenTx: (Long) -> Unit) {
         ) {
             item {
                 Text(
-                    "Tap one to add what it was for. Tick “remember” and the same recipient is filled in automatically next time.",
+                    "Tap one to edit or tag. Long-press to select multiple transactions.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             items(items, key = { it.id }) { tx ->
                 val cat = tx.categoryId?.let { catById[it] }
+                val isSelected = tx.id in selectedIds
+                var menuOpen by remember { mutableStateOf(false) }
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                    else MaterialTheme.colorScheme.surfaceContainerLowest,
                     shape = MaterialTheme.shapes.large,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onOpenTx(tx.id) },
+                        .clip(MaterialTheme.shapes.large)
+                        .combinedClickable(
+                            onClick = { if (selectMode) toggleSelect(tx.id) else onOpenTx(tx.id) },
+                            onLongClick = {
+                                selectMode = true
+                                toggleSelect(tx.id)
+                            },
+                        ),
                 ) {
-                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.padding(start = 12.dp, top = 12.dp, bottom = 12.dp, end = if (selectMode) 12.dp else 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (selectMode) {
+                            Checkbox(
+                                checked = isSelected,
+                                onCheckedChange = { toggleSelect(tx.id) },
+                                modifier = Modifier.size(36.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
                         TxIcon(tx, cat)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
@@ -138,10 +237,75 @@ fun InboxScreen(container: AppContainer, onOpenTx: (Long) -> Unit) {
                             }
                         }
                         AmountText(tx)
+                        if (!selectMode) {
+                            Box {
+                                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(36.dp)) {
+                                    Icon(
+                                        Icons.Filled.MoreVert,
+                                        contentDescription = "Transaction actions",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("Edit") },
+                                        leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                                        onClick = {
+                                            menuOpen = false
+                                            onOpenTx(tx.id)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Mark as tagged") },
+                                        leadingIcon = { Icon(Icons.Filled.DoneAll, null) },
+                                        onClick = {
+                                            menuOpen = false
+                                            scope.launch { container.repo.markReviewed(listOf(tx.id)) }
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                                        leadingIcon = { Icon(Icons.Filled.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                                        onClick = {
+                                            menuOpen = false
+                                            deleteTargets = listOf(tx)
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showBulkCategory) {
+        BulkCategoryDialog(
+            cats = cats,
+            count = selectedIds.size,
+            onDismiss = { showBulkCategory = false },
+            onSelect = { catId ->
+                val ids = selectedIds.toList()
+                showBulkCategory = false
+                exitSelection()
+                scope.launch { container.repo.updateCategory(ids, catId) }
+            },
+        )
+    }
+
+    if (deleteTargets.isNotEmpty()) {
+        DeleteTransactionsDialog(
+            txs = deleteTargets,
+            onDismiss = { deleteTargets = emptyList() },
+            onConfirm = {
+                val list = deleteTargets
+                deleteTargets = emptyList()
+                if (selectMode) exitSelection()
+                scope.launch { container.repo.deleteMany(list) }
+            },
+        )
     }
 }
 
@@ -155,6 +319,7 @@ fun TransactionsScreen(
     onPaste: () -> Unit,
     onPick: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val txs by container.repo.transactions.collectAsStateWithLifecycle(emptyList())
     val cats by container.repo.categories.collectAsStateWithLifecycle(emptyList())
     val catById = remember(cats) { cats.associateBy { it.id } }
@@ -162,6 +327,12 @@ fun TransactionsScreen(
     var categoryFilter by rememberSaveable { mutableStateOf<Long?>(null) }
     var typeFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var untaggedOnly by rememberSaveable { mutableStateOf(false) }
+
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(setOf<Long>()) }
+    var deleteTargets by remember { mutableStateOf<List<TransactionEntity>>(emptyList()) }
+    var showBulkCategory by remember { mutableStateOf(false) }
+    var showBulkType by remember { mutableStateOf(false) }
 
     val filtered = remember(txs, query, categoryFilter, typeFilter, untaggedOnly, catById) {
         val q = query.trim().lowercase().removePrefix("#")
@@ -178,22 +349,72 @@ fun TransactionsScreen(
     val grouped = remember(filtered) { filtered.groupBy { it.timestamp.toLocalDate() } }
     val currency = filtered.firstOrNull()?.currency
 
+    LaunchedEffect(txs) {
+        val valid = txs.mapTo(HashSet()) { it.id }
+        val pruned = selectedIds.filterTo(HashSet()) { it in valid }
+        if (pruned.size != selectedIds.size) selectedIds = pruned
+        if (txs.isEmpty()) selectMode = false
+    }
+
+    fun exitSelection() {
+        selectMode = false
+        selectedIds = emptySet()
+    }
+
+    fun toggleSelect(id: Long) {
+        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+    }
+
+    val selectedTxs = remember(txs, selectedIds) { txs.filter { it.id in selectedIds } }
+
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("History", fontWeight = FontWeight.SemiBold) },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
+            if (selectMode) {
+                TopAppBar(
+                    navigationIcon = { IconButton(onClick = ::exitSelection) { Icon(Icons.Filled.Close, "Cancel selection") } },
+                    title = { Text("${selectedIds.size} selected", fontWeight = FontWeight.SemiBold) },
+                    actions = {
+                        IconButton(onClick = {
+                            val visibleIds = filtered.mapTo(HashSet()) { it.id }
+                            selectedIds = if (visibleIds.isNotEmpty() && visibleIds.all { it in selectedIds }) {
+                                selectedIds - visibleIds
+                            } else {
+                                selectedIds + visibleIds
+                            }
+                        }) { Icon(Icons.Filled.SelectAll, "Select all") }
+                        if (selectedIds.isNotEmpty()) {
+                            IconButton(onClick = { showBulkCategory = true }) { Icon(Icons.Filled.Category, "Set category") }
+                            IconButton(onClick = { showBulkType = true }) { Icon(Icons.Filled.SwapHoriz, "Change type") }
+                            IconButton(onClick = { deleteTargets = selectedTxs }) {
+                                Icon(Icons.Filled.Delete, "Delete selected", tint = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                )
+            } else {
+                TopAppBar(
+                    title = { Text("History", fontWeight = FontWeight.SemiBold) },
+                    actions = {
+                        if (filtered.isNotEmpty()) {
+                            IconButton(onClick = { selectMode = true }) { Icon(Icons.Filled.Checklist, "Select transactions") }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                )
+            }
         },
         floatingActionButton = {
-            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SmallFloatingActionButton(onClick = onAddManual) { Icon(Icons.Filled.Create, "Type one in") }
-                SmallFloatingActionButton(onClick = onPick) { Icon(Icons.Filled.AddPhotoAlternate, "Pick a photo") }
-                ExtendedFloatingActionButton(
-                    onClick = onPaste,
-                    icon = { Icon(Icons.Filled.ContentPaste, null) },
-                    text = { Text("Paste") },
-                )
+            if (!selectMode) {
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SmallFloatingActionButton(onClick = onAddManual) { Icon(Icons.Filled.Create, "Type one in") }
+                    SmallFloatingActionButton(onClick = onPick) { Icon(Icons.Filled.AddPhotoAlternate, "Pick a photo") }
+                    ExtendedFloatingActionButton(
+                        onClick = onPaste,
+                        icon = { Icon(Icons.Filled.ContentPaste, null) },
+                        text = { Text("Paste") },
+                    )
+                }
             }
         },
     ) { p ->
@@ -271,13 +492,165 @@ fun TransactionsScreen(
                 }
                 items(list, key = { it.id }) { tx ->
                     TransactionRow(
-                        tx, tx.categoryId?.let { catById[it] }, onClick = { onOpenTx(tx.id) }, showDate = false,
+                        tx = tx,
+                        category = tx.categoryId?.let { catById[it] },
+                        onClick = { if (selectMode) toggleSelect(tx.id) else onOpenTx(tx.id) },
+                        showDate = false,
                         indent = tx.parentId != null && list.any { it.id == tx.parentId },
+                        selected = tx.id in selectedIds,
+                        selectionMode = selectMode,
+                        onLongClick = {
+                            selectMode = true
+                            toggleSelect(tx.id)
+                        },
+                        onDelete = { deleteTargets = listOf(tx) },
                     )
                 }
             }
         }
     }
+
+    if (showBulkCategory) {
+        BulkCategoryDialog(
+            cats = cats,
+            count = selectedIds.size,
+            onDismiss = { showBulkCategory = false },
+            onSelect = { catId ->
+                val ids = selectedIds.toList()
+                showBulkCategory = false
+                exitSelection()
+                scope.launch { container.repo.updateCategory(ids, catId) }
+            },
+        )
+    }
+
+    if (showBulkType) {
+        BulkTypeDialog(
+            count = selectedIds.size,
+            onDismiss = { showBulkType = false },
+            onSelect = { type ->
+                val ids = selectedIds.toList()
+                showBulkType = false
+                exitSelection()
+                scope.launch { container.repo.updateType(ids, type) }
+            },
+        )
+    }
+
+    if (deleteTargets.isNotEmpty()) {
+        DeleteTransactionsDialog(
+            txs = deleteTargets,
+            onDismiss = { deleteTargets = emptyList() },
+            onConfirm = {
+                val list = deleteTargets
+                deleteTargets = emptyList()
+                if (selectMode) exitSelection()
+                scope.launch { container.repo.deleteMany(list) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun DeleteTransactionsDialog(
+    txs: List<TransactionEntity>,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val single = txs.singleOrNull()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (single != null) "Delete transaction?" else "Delete ${txs.size} transactions?") },
+        text = {
+            Text(
+                if (single != null) {
+                    "Remove “${single.title()}” (${Money.format(single.amountCents, single.currency)})? The screenshot is deleted too once no other transaction uses it."
+                } else {
+                    "These ${txs.size} transactions will be permanently removed. Any screenshots with no remaining transactions are deleted too."
+                },
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text("Delete", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun BulkCategoryDialog(
+    cats: List<CategoryEntity>,
+    count: Int,
+    onDismiss: () -> Unit,
+    onSelect: (Long?) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Set category ($count)") },
+        text = {
+            LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                item {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelect(null) }
+                            .padding(vertical = 12.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("🏷️", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.width(12.dp))
+                        Text("No category", style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+                items(cats, key = { it.id }) { c ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelect(c.id) }
+                            .padding(vertical = 12.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(c.emoji, style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.width(12.dp))
+                        Text(c.name, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun BulkTypeDialog(
+    count: Int,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Change type ($count)") },
+        text = {
+            Column {
+                TxTypes.all.forEach { t ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelect(t) }
+                            .padding(vertical = 12.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(TxTypes.label(t), style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 /** Full-screen screenshot with the transaction's row highlighted. */
